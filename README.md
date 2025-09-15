@@ -10,7 +10,7 @@
 - Автоматические отчеты и уведомления.
 
 ## Установка и запуск
-1. Клонируйте репозиторий: `git clone ...`
+1. Клонируйте репозиторий: `git clone https://github.com/wannny-n/bash-tech-tg-bot.git`
 2. Создайте и активируйте виртуальное окружение: `python -m venv .venv`
 3. Установите зависимости: `pip install -r requirements.txt`
 4. Создайте файлы `.env`, `credentials.json`, `roles.json` на основе примеров.

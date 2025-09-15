@@ -1,0 +1,22 @@
+# Виртуальное окружение
+.venv/
+venv/
+
+# Файлы IDE (PyCharm, VS Code)
+.idea/
+.vscode/
+
+# Кэш Python
+__pycache__/
+*.pyc
+
+# Секретные файлы
+.env
+credentials.json
+roles.json
+
+# База данных
+db/users.db
+
+# Логи
+logs/

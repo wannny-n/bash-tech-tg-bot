@@ -1,0 +1,102 @@
+# Файл: main.py (ПОЛНАЯ ВЕРСИЯ С ЛОГИРОВАНИЕМ)
+
+import asyncio
+import logging
+import sys
+import os
+from datetime import datetime
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+
+from config import BOT_TOKEN
+from db.database import init_db
+from handlers import common, driver, mechanic, manager, accountant, admin
+from scheduler.tasks import scheduler, scheduled_job_wrapper, morning_summary_job_wrapper, daily_report_job_wrapper, \
+    weekly_trip_report_job_wrapper, daily_reminder_job_wrapper
+
+
+async def main() -> None:
+    # --- НАСТРОЙКА ЛОГИРОВАНИЯ ---
+
+    # Создаем папку для логов, если она не существует
+    logs_folder = 'logs'
+    os.makedirs(logs_folder, exist_ok=True)
+
+    # Формируем имя файла лога с текущей датой и временем
+    log_filename = os.path.join(logs_folder, f"bot_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.log")
+
+    # Настраиваем базовую конфигурацию логирования
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        handlers=[
+            logging.FileHandler(log_filename, encoding='utf-8'),  # Обработчик для записи в файл
+            logging.StreamHandler(sys.stdout)  # Обработчик для вывода в консоль
+        ]
+    )
+
+    logging.info("--- Запуск бота ---")
+
+    logging.info("Инициализация базы данных...")
+    init_db()
+
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+    )
+    dp = Dispatcher()
+
+    dp.include_router(common.router)
+    dp.include_router(driver.router)
+    dp.include_router(mechanic.router)
+    dp.include_router(manager.router)
+    dp.include_router(accountant.router)
+    dp.include_router(admin.router)
+
+    # Добавляем задачу в планировщик, передавая в нее объект bot
+    scheduler.add_job(
+        scheduled_job_wrapper,
+        trigger='cron',
+        hour=21,
+        minute=23,
+        kwargs={'bot': bot}
+    )
+    scheduler.add_job(
+        morning_summary_job_wrapper,
+        trigger='cron',
+        hour=7,  # Утром в 9:00
+        minute=0,
+        kwargs={'bot': bot}
+    )
+    scheduler.add_job(
+        daily_report_job_wrapper,
+        trigger='cron',
+        hour=20,
+        minute=28,
+        kwargs={'bot': bot}  # <-- УБЕДИТЕСЬ, ЧТО ЭТА СТРОКА ДОБАВЛЕНА
+    )
+    scheduler.add_job(
+        weekly_trip_report_job_wrapper,
+        trigger='cron', day_of_week='mon', hour=20, minute=39  # Каждый понедельник в 10:00
+    )
+    scheduler.add_job(
+        daily_reminder_job_wrapper,
+        trigger='cron', hour=20, minute=42, # Каждый день в 18:00 по МСК
+        kwargs={'bot': bot}
+    )
+
+    scheduler.start()
+    logging.info("Планировщик задач запущен.")
+
+    await bot.delete_webhook(drop_pending_updates=True)
+    logging.info("Запуск polling...")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        logging.info("--- Бот остановлен вручную ---")

@@ -14,4 +14,4 @@
 2. Создайте и активируйте виртуальное окружение: `python -m venv .venv`
 3. Установите зависимости: `pip install -r requirements.txt`
 4. Создайте файлы `.env`, `credentials.json`, `roles.json` на основе примеров.
-5. Запустите бота: `python main.py`пшпщ
+5. Запустите бота: `python main.py`

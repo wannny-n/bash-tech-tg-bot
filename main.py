@@ -41,12 +41,12 @@ async def main() -> None:
 
     logging.info("Инициализация базы данных...")
     init_db()
-##    proxy_url = "http://proxy.server:3128"
-  #  session = AiohttpSession(proxy=proxy_url)
+    proxy_url = "http://proxy.server:3128"
+    session = AiohttpSession(proxy=proxy_url)
     bot = Bot(
         token=BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-       # session = session
+        session = session
     )
     dp = Dispatcher()
 

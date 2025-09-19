@@ -69,9 +69,11 @@ from keyboards.inline import get_day_type_keyboard, DayTypeCallback, get_downtim
 @router.message(F.text == "📝 Сдать отчет")
 async def start_report(message: Message, state: FSMContext):
     await state.clear()
-    today_str = datetime.now().strftime('%d.%m.%Y')
+
+    # === ИЗМЕНЕНИЕ: Обновляем текст и пример ===
+    today_str = datetime.now().strftime('%d.%m')  # Показываем пример в новом формате
     await message.answer(
-        "Введите дату, за которую вы хотите сдать отчет, в формате <b>ДД.ММ.ГГГГ</b>\n"
+        "Введите дату отчета в формате <b>ДД.ММ</b>\n"
         f"(например, {today_str}):"
     )
     await state.set_state(ReportState.entering_report_date)
@@ -105,16 +107,29 @@ async def show_monthly_summary(message: Message):
 @router.message(ReportState.entering_report_date)
 async def handle_manual_date_input(message: Message, state: FSMContext):
     try:
-        report_date_obj = datetime.strptime(message.text.strip(), '%d.%m.%Y')
+        # === ИЗМЕНЕНИЕ: Логика обработки даты "ДД.ММ" ===
+        date_str = message.text.strip()
+        current_year = datetime.now().year
+
+        # Добавляем текущий год к введенной дате
+        full_date_str = f"{date_str}.{current_year}"
+
+        # Пытаемся преобразовать в дату
+        report_date_obj = datetime.strptime(full_date_str, '%d.%m.%Y')
+
         await state.update_data(report_date_obj=report_date_obj)
+
         await message.answer(
             f"Отчет за <b>{report_date_obj.strftime('%d.%m.%Y')}</b>. Укажите смену:",
             reply_markup=get_shift_keyboard()
         )
         await state.set_state(ReportState.choosing_shift)
-    except ValueError:
-        await message.answer("<b>❗️ Неверный формат даты.</b>\nПожалуйста, введите дату в формате <b>ДД.ММ.ГГГГ</b>.")
 
+    except ValueError:
+        await message.answer(
+            "<b>❗️ Неверный формат даты.</b>\n"
+            "Пожалуйста, введите дату в формате <b>ДД.ММ</b> (например, 15.09)."
+        )
 
 @router.callback_query(ReportState.choosing_shift, ShiftCallback.filter())
 async def handle_shift_choice(query: CallbackQuery, callback_data: ShiftCallback, state: FSMContext):

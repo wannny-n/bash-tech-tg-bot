@@ -10,8 +10,10 @@ from google_sheets import sheets_api
 from utils.states import AddContragentState, ManageObjectState # <-- Обновляем импорт
 from keyboards.inline import CallbackData, InlineKeyboardBuilder
 from datetime import datetime
-# Регулярное выражение для проверки госномера
-from .driver import VEHICLE_REGEX
+from handlers.driver import (
+    get_vehicle_types_keyboard, VehicleTypeCallback,
+    get_vehicles_keyboard, VehicleCallback
+)
 import re
 
 router = Router()
@@ -41,25 +43,53 @@ async def enter_contragent_name(message: Message, state: FSMContext):
     await state.set_state(AddContragentState.entering_object_name)
 
 
-# --- Шаг 2: Ввод названия объекта ---
 @router.message(AddContragentState.entering_object_name)
 async def enter_object_name(message: Message, state: FSMContext):
     await state.update_data(object_name=message.text.strip())
-    await message.answer("Принято. Теперь введите госномер техники для этого объекта (например, А123АА102):")
-    await state.set_state(AddContragentState.entering_gos_nomer)
+
+    # Теперь переходим к выбору типа техники
+    vehicle_types = sheets_api.get_vehicle_types()
+    if not vehicle_types:
+        await message.answer("В справочнике не найдены типы техники. Сначала добавьте их в режиме Админа.")
+        await state.clear()
+        return
+
+    await message.answer(
+        "Принято. Теперь выберите тип техники для этого объекта:",
+        reply_markup=get_vehicle_types_keyboard(vehicle_types)
+    )
+    await state.set_state(AddContragentState.choosing_vehicle_type)
 
 
-# --- Шаг 3: Ввод и валидация госномера ---
-@router.message(AddContragentState.entering_gos_nomer)
-async def enter_gos_nomer(message: Message, state: FSMContext):
-    gos_nomer = message.text.upper().strip()
-    if re.fullmatch(VEHICLE_REGEX, gos_nomer):
-        await state.update_data(gos_nomer=gos_nomer)
-        await message.answer(
-            f"Госномер {gos_nomer} принят. Теперь введите стоимость часа работы этой техники для данного контрагента (только число):")
-        await state.set_state(AddContragentState.entering_rate)
-    else:
-        await message.answer("<b>Неверный формат госномера.</b> Попробуйте еще раз или напишите 'отмена'.")
+# --- НОВЫЙ ШАГ: Выбор типа техники ---
+@router.callback_query(AddContragentState.choosing_vehicle_type, VehicleTypeCallback.filter())
+async def handle_manager_vehicle_type(query: CallbackQuery, callback_data: VehicleTypeCallback, state: FSMContext):
+    v_type = callback_data.v_type
+
+    vehicles = sheets_api.get_vehicles_by_type(v_type)
+    if not vehicles:
+        await query.message.answer("Для этого типа не найдено машин в справочнике.")
+        await state.clear()
+        return
+
+    await query.message.edit_text(
+        f"Выбран тип: <b>{v_type}</b>\n\nТеперь выберите конкретную машину, которая будет работать на объекте:",
+        reply_markup=get_vehicles_keyboard(vehicles)
+    )
+    await state.set_state(AddContragentState.choosing_gos_nomer)
+
+
+# --- НОВЫЙ ШАГ: Выбор госномера ---
+# Старый хендлер enter_gos_nomer удаляем
+@router.callback_query(AddContragentState.choosing_gos_nomer, VehicleCallback.filter())
+async def handle_manager_gos_nomer(query: CallbackQuery, callback_data: VehicleCallback, state: FSMContext):
+    gos_nomer = callback_data.gos_nomer
+    await state.update_data(gos_nomer=gos_nomer)
+
+    await query.message.edit_text(
+        f"Выбрана машина: <b>{gos_nomer}</b>\n\nТеперь введите стоимость часа работы этой техники для данного контрагента (только число):")
+    await state.set_state(AddContragentState.entering_rate)
+
 
 @router.message(AddContragentState.entering_rate)
 async def enter_rate(message: Message, state: FSMContext):

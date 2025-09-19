@@ -9,7 +9,7 @@ from datetime import datetime
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-
+from aiogram.client.session.aiohttp import AiohttpSession
 from config import BOT_TOKEN
 from db.database import init_db
 from handlers import common, driver, mechanic, manager, accountant, admin
@@ -41,10 +41,12 @@ async def main() -> None:
 
     logging.info("Инициализация базы данных...")
     init_db()
-
+##    proxy_url = "http://proxy.server:3128"
+  #  session = AiohttpSession(proxy=proxy_url)
     bot = Bot(
         token=BOT_TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+       # session = session
     )
     dp = Dispatcher()
 
@@ -93,6 +95,16 @@ async def main() -> None:
     await bot.delete_webhook(drop_pending_updates=True)
     logging.info("Запуск polling...")
     await dp.start_polling(bot)
+    required_paths = [
+        'temp_files/uploads',
+        'temp_files/processed'
+    ]
+
+    for path in required_paths:
+        # os.makedirs с exist_ok=True создает папку и все родительские,
+        # и не выдает ошибку, если они уже существуют.
+        os.makedirs(path, exist_ok=True)
+        logging.info(f"Папка {path} проверена/создана.")
 
 
 if __name__ == "__main__":

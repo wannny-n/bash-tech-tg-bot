@@ -18,18 +18,20 @@ def get_contact_keyboard() -> ReplyKeyboardMarkup:
 # --- ОБЩАЯ КНОПКА ---
 main_menu_button = KeyboardButton(text="🏠 Главное меню")
 
+
 def get_driver_main_keyboard() -> ReplyKeyboardMarkup:
     report_button = KeyboardButton(text="📝 Сдать отчет")
     summary_button = KeyboardButton(text="📊 Итоги за месяц")
+    waybill_button = KeyboardButton(text="📄 Сдать путевой лист")  # <-- НОВАЯ КНОПКА
 
     return ReplyKeyboardMarkup(
         keyboard=[
             [report_button, summary_button],
-            [main_menu_button]  # <-- ДОБАВЛЯЕМ
+            [waybill_button],  # <-- ДОБАВЛЯЕМ
+            [main_menu_button]
         ],
         resize_keyboard=True
     )
-
 
 def get_mechanic_main_keyboard() -> ReplyKeyboardMarkup:
     check_to_button = KeyboardButton(text="🛠️ Статус ТО")

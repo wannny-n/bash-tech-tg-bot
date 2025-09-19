@@ -20,3 +20,5 @@ db/users.db
 
 # Логи
 logs/
+
+temp_files/

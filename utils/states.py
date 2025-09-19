@@ -2,26 +2,32 @@
 
 from aiogram.fsm.state import State, StatesGroup
 
+class RegistrationState(StatesGroup):
+    entering_fio = State()
 class ReportState(StatesGroup):
     entering_report_date = State() # <-- Здесь будем вводить дату текстом
     choosing_shift = State()       # <-- Новое состояние для выбора смены
     choosing_day_type = State()
+    choosing_vehicle_type = State()
+    choosing_vehicle = State()
     entering_vehicle = State()
     entering_work_hours = State()
     entering_repair_hours = State()
     entering_fuel = State()
     choosing_downtime_type = State()
 
+# Файл: /utils/states.py
 class MarkTOState(StatesGroup):
+    choosing_vehicle_type = State() # <-- НОВОЕ
     choosing_vehicle = State()
     choosing_to_type = State()
-    # Пока не используем, но оставим на будущее для ТЗ
-    # entering_comment = State()
 
+# Файл: /utils/states.py
 class AddContragentState(StatesGroup):
     entering_contragent_name = State()
     entering_object_name = State()
-    entering_gos_nomer = State()
+    choosing_vehicle_type = State() # <-- НОВОЕ
+    choosing_gos_nomer = State()    # <-- НОВОЕ
     entering_rate = State()
     entering_start_date = State()
 
@@ -60,3 +66,7 @@ class AddDriverState(StatesGroup):
     entering_phone = State()
     entering_fio = State()
     entering_rate = State()
+
+class WaybillState(StatesGroup):
+    waiting_for_photo1 = State()
+    waiting_for_photo2 = State()

@@ -303,23 +303,32 @@ async def start_waybill(message: Message, state: FSMContext):
     )
     await state.set_state(WaybillState.waiting_for_photo1)
 
-
 @router.message(WaybillState.waiting_for_photo1, F.photo)
 async def handle_waybill_photo1(message: Message, state: FSMContext, bot: Bot):
     photo = message.photo[-1]
     photo_path = f"temp_files/uploads/{photo.file_id}_1.jpg"
+    processed_path = photo_path.replace('uploads', 'processed')
 
     try:
         await bot.download(photo, destination=photo_path)
-        await state.update_data(photo1_path=photo_path)
 
-        await message.answer(
-            "✅ Отлично! Первое фото принято.\n\n<b>Шаг 2 из 2: Оборотная сторона</b>\n\nТеперь сфотографируйте оборотную сторону листа по тем же правилам.")
-        await state.set_state(WaybillState.waiting_for_photo2)
+        # Сразу пытаемся обработать первое фото
+        result = image_processor.process_image(photo_path, processed_path)
+
+        if result == "success":
+            await state.update_data(photo1_processed_path=processed_path, photo1_original_path=photo_path)
+            await message.answer("✅ Отлично! Первое фото обработано.\n\n<b>Шаг 2 из 2: Оборотная сторона</b>\n\nТеперь сфотографируйте оборотную сторону листа по тем же правилам.")
+            await state.set_state(WaybillState.waiting_for_photo2)
+        else: # 'fallback' или 'error'
+            # Если не получилось, просим переделать
+            await message.answer(
+                "❌ <b>Не удалось обработать фото.</b>\n\n"
+                "Похоже, на снимке не удалось найти контуры документа. Пожалуйста, попробуйте еще раз, соблюдая правила съемки.",
+            )
+            # Состояние не меняем, остаемся в ожидании первого фото
     except Exception as e:
-        logging.error(f"Ошибка при скачивании первого фото: {e}")
-        await message.answer("Не удалось сохранить фото. Попробуйте еще раз.")
-
+        logging.error(f"Ошибка при скачивании или обработке первого фото: {e}", exc_info=True)
+        await message.answer("Произошла непредвиденная ошибка. Попробуйте еще раз.")
 
 @router.message(WaybillState.waiting_for_photo1)
 async def incorrect_photo1(message: Message):
@@ -329,64 +338,64 @@ class WaybillDecision(CallbackData, prefix="wb_decision"):
     action: str  # 'approve' или 'reject'
     driver_id: int # ID машиниста, который сдал лист
 
+
 @router.message(WaybillState.waiting_for_photo2, F.photo)
 async def handle_waybill_photo2(message: Message, state: FSMContext, bot: Bot):
-    await message.answer("✅ Второе фото принято. Обрабатываю и отправляю на проверку...")
-
-    user_data = await state.get_data()
-    photo1_path = user_data.get("photo1_path")
-
     photo2 = message.photo[-1]
     photo2_path = f"temp_files/uploads/{photo2.file_id}_2.jpg"
+    processed_path2 = photo2_path.replace('uploads', 'processed')
 
     try:
         await bot.download(photo2, destination=photo2_path)
+
+        # Пытаемся обработать второе фото
+        result = image_processor.process_image(photo2_path, processed_path2)
+
+        if result != "success":
+            await message.answer(
+                "❌ <b>Не удалось обработать второе фото.</b>\n\n"
+                "Пожалуйста, попробуйте отправить его еще раз, соблюдая правила съемки.",
+            )
+            return  # Остаемся в ожидании второго фото
+
+        await message.answer("✅ Второе фото обработано. Отправляю на проверку...")
+
+        user_data = await state.get_data()
+        processed_path1 = user_data.get("photo1_processed_path")
+        photo1_original_path = user_data.get("photo1_original_path")  # Берем путь к оригиналу
         await state.clear()
 
-        # 1. Обработка изображений (без изменений)
-        processed_path1 = photo1_path.replace('uploads', 'processed')
-        processed_path2 = photo2_path.replace('uploads', 'processed')
-        success1 = image_processor.process_image(photo1_path, processed_path1)
-        success2 = image_processor.process_image(photo2_path, processed_path2)
-        if not (success1 and success2):
-            await message.answer(
-                "❗️ Не удалось обработать одно из изображений. Попробуйте еще раз с более качественным фото.")
-            return
-
-        # 2. Формирование имени файла и данных (без изменений)
+        # --- Дальше идет логика создания PDF и отправки админу ---
         driver_id = message.from_user.id
         user_phone = get_user_phone_by_id(driver_id)
         driver_info = sheets_api.get_driver_info_by_phone(user_phone)
         fio = driver_info.get('name', 'unknown_driver') if driver_info else user_phone
         month_year = datetime.now().strftime("%B_%Y")
-        pdf_filename = f"Путевой_лист_{fio.replace(' ', '_')}_{month_year}.pdf"
+        phone_digits = "".join(filter(str.isdigit, user_phone)) if user_phone else "unknown_phone"
+        pdf_filename = f"Путевой_лист_{phone_digits}_{fio.replace(' ', '_')}_{month_year}.pdf"
         pdf_path = f"temp_files/processed/{pdf_filename}"
 
-        # 3. Создание PDF (без изменений)
         image_processor.create_pdf_from_images([processed_path1, processed_path2], pdf_path)
 
-        # === ГЛАВНОЕ ИЗМЕНЕНИЕ: Отправка Админам на проверку ===
-
-        # 4. Находим всех админов
         admin_ids = get_user_ids_by_role('Админ')
         if not admin_ids:
-            logging.error("Не найдено ни одного Админа для отправки путевого листа на проверку.")
-            await message.answer("Отчет создан, но не найдены администраторы для проверки. Свяжитесь с руководством.")
+            logging.error("Не найдено админов для отправки путевого листа на проверку.")
+            await message.answer("Отчет создан, но не найдены администраторы для проверки.")
+            await message.answer_document(
+                FSInputFile(pdf_path, filename=pdf_filename),
+                caption=f"Тестовый PDF путевого листа за {month_year} готов. Проверьте результат обработки."
+            )
+            logging.info(f"Тестовый PDF путевого листа отправлен машинисту {message.from_user.id}")
+
             return
 
-        # 5. Создаем инлайн-клавиатуру для админа
         builder = InlineKeyboardBuilder()
         builder.button(text="✅ Принять", callback_data=WaybillDecision(action="approve", driver_id=driver_id))
         builder.button(text="❌ Отклонить", callback_data=WaybillDecision(action="reject", driver_id=driver_id))
+        caption_for_admin = (f"📄 <b>Новый путевой лист на проверку</b>\n\n"
+                             f"<b>От:</b> {fio}\n"
+                             f"<b>Телефон:</b> <code>{user_phone}</code>")
 
-        # 6. Формируем сообщение для админа
-        caption_for_admin = (
-            f"📄 <b>Новый путевой лист на проверку</b>\n\n"
-            f"<b>От:</b> {fio}\n"
-            f"<b>Телефон:</b> <code>{user_phone}</code>"
-        )
-
-        # 7. Рассылаем PDF с кнопками всем админам
         sent_to_admins = 0
         for admin_id in admin_ids:
             try:
@@ -401,22 +410,24 @@ async def handle_waybill_photo2(message: Message, state: FSMContext, bot: Bot):
                 logging.warning(f"Не удалось отправить путевой лист админу {admin_id}: {e}")
 
         if sent_to_admins > 0:
-            await message.answer("✅ Ваш путевой лист успешно сформирован и отправлен на проверку администратору.")
+            await message.answer("✅ Ваш путевой лист успешно сформирован и отправлен на проверку.")
         else:
-            await message.answer("❗️ Не удалось отправить путевой лист на проверку. Свяжитесь с руководством.")
+            await message.answer("❗️ Не удалось отправить путевой лист на проверку.")
 
-        # 8. Очищаем временные файлы (без изменений)
         try:
-            os.remove(photo1_path)
+            os.remove(photo1_original_path)
             os.remove(photo2_path)
-            # PDF пока не удаляем, он нужен для отправки
-        except OSError as e:
-            logging.error(f"Ошибка при очистке временных файлов фото: {e}")
+            os.remove(processed_path1)
+            os.remove(processed_path2)
+        except (OSError, TypeError) as e:
+            logging.error(f"Ошибка при очистке временных файлов: {e}")
 
     except Exception as e:
-        logging.error(f"Ошибка на финальном этапе обработки путевого листа: {e}", exc_info=True)
-        await message.answer("Произошла критическая ошибка при создании PDF. Пожалуйста, сообщите администратору.")
+        logging.error(f"Критическая ошибка на шаге второго фото: {e}", exc_info=True)
+        await message.answer("Произошла критическая ошибка. Сообщите администратору.")
         await state.clear()
+
+
 @router.message(WaybillState.waiting_for_photo2)
 async def incorrect_photo2(message: Message):
     await message.answer("Это не похоже на фото. Пожалуйста, отправьте именно фотографию.")

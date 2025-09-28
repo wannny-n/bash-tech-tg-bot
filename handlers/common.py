@@ -3,10 +3,10 @@ import json
 from aiogram import Router, F
 from aiogram.filters import CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message, ReplyKeyboardRemove
+from aiogram.types import Message, ReplyKeyboardRemove, CallbackQuery
 from aiogram.utils.markdown import hlink
 
-from db.database import user_exists, add_user, get_user_role
+from db.database import user_exists, add_user, get_user_role, get_user_ids_by_role
 from keyboards.reply import (
     get_contact_keyboard, get_driver_main_keyboard,
     get_mechanic_main_keyboard, get_manager_main_keyboard,
@@ -14,7 +14,8 @@ from keyboards.reply import (
 )
 from utils.states import RegistrationState
 from google_sheets import sheets_api
-
+from keyboards.inline import DriverAvailabilityCallback
+from db.database import get_user_phone_by_id
 
 # --- Логика загрузки ролей ---
 def load_roles():
@@ -165,3 +166,45 @@ async def back_to_main_menu(message: Message, state: FSMContext):
     """
     await state.clear()
     await cmd_start(message)
+
+
+# Файл: /handlers/common.py
+
+
+
+# Добавляем в конец файла
+@router.callback_query(DriverAvailabilityCallback.filter())
+async def handle_driver_availability(query: CallbackQuery, callback_data: DriverAvailabilityCallback):
+    is_ready = callback_data.is_ready == "yes"
+
+    # Обновляем статус в handbook
+    user_phone = get_user_phone_by_id(query.from_user.id)
+    if user_phone:
+        sheets_api.update_driver_availability(user_phone, is_ready)
+
+    # Отвечаем пользователю
+    if is_ready:
+        await query.message.edit_text(
+            "Отлично! Ваш статус обновлен на 'Готов к работе'. Будем иметь вас в виду при распределении новых объектов.")
+    else:
+        await query.message.edit_text("Понятно. Ваш статус обновлен. Как будете готовы — сообщите главному механику.")
+
+    # Уведомляем руководство об ответе
+    admin_ids = get_user_ids_by_role('Админ')
+    mechanic_ids = get_user_ids_by_role('Механик')
+    recipients = set(admin_ids + mechanic_ids)
+
+    answer_text = "✅ Готов к работе" if is_ready else "❌ Пока не готов"
+    notification_text = (
+        f"<b>🔔 Ответ от машиниста:</b>\n\n"
+        f"<b>{query.from_user.full_name}</b> ({user_phone})\n"
+        f"на запрос о готовности ответил: <b>{answer_text}</b>"
+    )
+
+    for user_id in recipients:
+        try:
+            await query.bot.send_message(user_id, notification_text)
+        except Exception:
+            pass
+
+    await query.answer()

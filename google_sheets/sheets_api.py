@@ -5,6 +5,10 @@ import logging
 from datetime import datetime, timedelta
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
+from collections import defaultdict
+import gspread.utils
+
+
 
 # --- Константы ---
 CREDENTIALS_FILE = 'credentials.json'
@@ -56,9 +60,14 @@ def normalize_phone(phone: str) -> str:
 
 # === БЛОК 2: Функции для Машиниста ===
 
+# Файл: /google_sheets/sheets_api.py
+
 def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: datetime | None = None,
                      shift: str | None = None):
-    """Добавляет строку с сырыми данными отчета в лист 'raw_data'."""
+    """
+    Добавляет строку с данными в raw_data, НЕ затрагивая столбцы с формулами.
+    Числа передаются как числа, чтобы Google Sheets сам их отформатировал.
+    """
     spreadsheet = get_spreadsheet()
     if not spreadsheet:
         logging.warning("Не могу добавить запись, нет подключения.")
@@ -70,20 +79,47 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
         shift_hour = 10 if shift == 'day' else 20
         final_datetime = report_date_obj.replace(hour=shift_hour, minute=0, second=0, microsecond=0)
         report_timestamp_str = final_datetime.strftime('%d.%m.%Y %H:%M:%S')
-        row_to_insert = [
-            report_timestamp_str, user_phone, report_data.get('day_type', ''),
-            report_data.get('gos_nomer', ''), to_float(report_data.get('repair_hours', 0)),
-            to_float(report_data.get('work_hours', 0)), to_float(report_data.get('fuel', 0)),
+
+        # === ГЛАВНОЕ ИСПРАВЛЕНИЕ: Готовим данные ПРАВИЛЬНО ===
+        # Числа должны передаваться как числа (float), а не строки с запятыми
+        data_to_insert = [
+            report_timestamp_str,
+            user_phone,
+            report_data.get('day_type', ''),
+            report_data.get('gos_nomer', ''),
+            to_float(report_data.get('repair_hours', 0)),
+            to_float(report_data.get('work_hours', 0)),
+            to_float(report_data.get('fuel', 0)),
             report_data.get('status', '')
         ]
-        worksheet.append_row(row_to_insert)
-        logging.info(
-            f"Данные для {user_phone} за {report_date_obj.strftime('%d.%m.%Y')} ({shift} смена) успешно записаны.")
+
+        # Оценка состояния (столбец K)
+        condition_rating = report_data.get('condition_rating', '')
+
+        # === ИСПРАВЛЕНИЕ №2: Оставляем ТОЛЬКО ОДИН метод записи ===
+
+        # 1. Находим номер следующей пустой строки
+        # get_all_values() - самый надежный способ
+        all_values = worksheet.get_all_values()
+        next_row_num = len(all_values) + 1
+
+        # 2. Готовим пакетное обновление только для нужных столбцов
+        batch_updates = [
+            # Записываем данные в столбцы A-H
+            {'range': f'A{next_row_num}:H{next_row_num}', 'values': [data_to_insert]},
+            # Записываем оценку в столбец K
+            {'range': f'K{next_row_num}', 'values': [[condition_rating]]}
+        ]
+
+        # 3. Выполняем запись ОДИН РАЗ
+        worksheet.batch_update(batch_updates, value_input_option='USER_ENTERED')
+
+        logging.info(f"Данные для {user_phone} успешно записаны в строку {next_row_num} листа 'raw_data'.")
         return True
+
     except Exception as e:
         logging.error(f"Произошла ошибка при записи в лист 'raw_data': {e}", exc_info=True)
         return False
-
 
 def get_driver_monthly_summary(user_phone: str) -> dict | None:
     """Считает итоговую сводку для машиниста, используя ставку типа техники."""
@@ -229,37 +265,74 @@ def add_vehicle_to_handbook(data: dict) -> str:
         return "error"
 
 
-def mark_to_as_done(gos_nomer: str, to_type: str, user_full_name: str) -> bool:
-    """Отмечает ТО как выполненное: обновляет to_tracker и добавляет запись в to_history."""
+# Файл: /google_sheets/sheets_api.py
+
+# ... (импорты и другие функции) ...
+
+# === ПОЛНЫЙ КОД ФУНКЦИИ mark_to_as_done ДЛЯ ЗАМЕНЫ ===
+
+def mark_to_as_done(gos_nomer: str, to_type: str, user_full_name: str, fact_data: dict) -> bool:
+    """
+    Отмечает ТО как выполненное и записывает фактический расход в to_history.
+    Работает с числовым форматом to_type (например, "250").
+    """
     spreadsheet = get_spreadsheet()
-    if not spreadsheet: return False
+    if not spreadsheet:
+        logging.error(f"Не удалось отметить ТО для {gos_nomer}: нет подключения к Sheets.")
+        return False
     try:
+        # --- Часть 1: Обновление to_tracker ---
         worksheet_tracker = spreadsheet.worksheet("to_tracker")
         cell = worksheet_tracker.find(gos_nomer, in_column=1)
         if not cell:
             logging.warning(f"Не найден госномер {gos_nomer} в to_tracker для отметки ТО.")
             return False
 
-        next_to_map = {"ТО-250": 500, "ТО-500": 750, "ТО-750": 1000, "ТО-1000": 2000, "ТО-2000": 250}
-        next_to_target = next_to_map.get(to_type, 250)
+        # Карта следующих ТО
+        next_to_map = {
+            "250": "500", "500": "750", "750": "1000", "1000": "1250",
+            "1250": "1500", "1500": "1750", "1750": "2000", "2000": "250"
+        }
+        next_to_target_value = next_to_map.get(str(to_type), "250")
 
-        if to_type == "ТО-2000":
+        # Если это ТО-2000, сбрасываем счетчик наработки
+        if str(to_type) == "2000":
             worksheet_tracker.update_cell(cell.row, 2, 0)  # B: Текущая наработка
             logging.info(f"Сброшена наработка для {gos_nomer} после ТО-2000.")
 
-        worksheet_tracker.update_cell(cell.row, 3, next_to_target)  # C: Следующее ТО
+        # Обновляем ячейку 'Следующее ТО' (колонка C) на новое числовое значение
+        worksheet_tracker.update_cell(cell.row, 3, int(next_to_target_value))
 
+        # --- Часть 2: Запись в to_history ---
         worksheet_history = spreadsheet.worksheet("to_history")
-        history_row = [datetime.now().strftime('%d.%m.%Y'), gos_nomer, to_type, user_full_name,
-                       "Выполнено через Telegram-бот"]
+
+        # Формируем красивую строку для записи в историю (например, "ТО-250 ч")
+        to_type_text_for_history = f"ТО-{to_type} ч"
+
+        history_row = [
+            datetime.now().strftime('%d.%m.%Y'),
+            gos_nomer,
+            to_type_text_for_history,  # <-- Записываем красивый текст
+            user_full_name,
+            to_float(fact_data.get('Моторное масло (ДВС)', 0)),
+            to_float(fact_data.get('Гидравлическое масло', 0)),
+            to_float(fact_data.get('Масло в трансмиссии (КПП, ГТ)', 0)),
+            to_float(fact_data.get('Антифриз', 0)),
+            to_float(fact_data.get('Масло в ведущих мостах, вальце', 0)),
+            int(to_float(fact_data.get('Фильтры Масла ДВС', 0))),
+            int(to_float(fact_data.get('Фильтры Топливные', 0))),
+            int(to_float(fact_data.get('Фильтры Воздушный', 0))),
+            int(to_float(fact_data.get('Фильтры Гидравлические', 0))),
+            int(to_float(fact_data.get('Фильтры кпп гтр', 0))),
+            fact_data.get('comment', "Выполнено через Telegram-бот")
+        ]
         worksheet_history.append_row(history_row)
 
-        logging.info(f"ТО ({to_type}) для {gos_nomer} отмечено. Статус в таблице обновится автоматически.")
+        logging.info(f"ТО ({to_type_text_for_history}) для {gos_nomer} отмечено с фактическим расходом.")
         return True
     except Exception as e:
         logging.error(f"Ошибка при отметке ТО для {gos_nomer}: {e}", exc_info=True)
         return False
-
 
 def update_vehicle_type_rate(vehicle_type: str, new_rate: float) -> bool:
     """Обновляет часовую ставку для типа техники в handbook (колонка C)."""
@@ -728,3 +801,749 @@ def generate_weekly_trip_report():
     except Exception as e:
         logging.error(f"Ошибка при формировании отчета по командировочным: {e}", exc_info=True)
         return False
+
+
+# Файл: /google_sheets/sheets_api.py
+
+def get_to_norms(vehicle_type: str, to_type: str) -> dict:
+    """
+    Возвращает нормативы расхода для указанного вида ТО и ТИПА ТЕХНИКИ.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return {}
+    try:
+        worksheet = spreadsheet.worksheet("to_handbook")
+        all_records = worksheet.get_all_records()
+
+        norms = {}
+        for record in all_records:
+            # === ИЗМЕНЕНИЕ: Сравниваем строку с числом ===
+            # Приводим значение из ячейки к строке для надежного сравнения
+            record_to_type = str(record.get('Моточасы', '')).strip()
+
+            if record.get('Тип техники') == vehicle_type and record_to_type == to_type:
+                # Нашли! Собираем все непустые значения.
+                for key, value in record.items():
+                    if key not in ['Тип техники', 'Моточасы'] and value not in ['', None]:
+                        norms[key] = value
+                break
+
+        logging.info(f"Получены нормативы для {vehicle_type} (ТО-{to_type}): {norms}")
+        return norms
+    except Exception as e:
+        logging.error(f"Ошибка при получении нормативов для {vehicle_type} (ТО-{to_type}): {e}")
+        return {}
+
+def get_vehicle_type_by_gosnomer(gos_nomer: str) -> str | None:
+    """Возвращает тип техники по ее госномеру из handbook."""
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return None
+    try:
+        worksheet = spreadsheet.worksheet("handbook")
+        # E: Госномер, G: Тип
+        all_vehicles = worksheet.get("E2:G")
+        for row in all_vehicles:
+            if len(row) > 0 and row[0] == gos_nomer:
+                # Возвращаем тип из 3-го столбца нашего диапазона (G)
+                return row[2] if len(row) > 2 else None
+        return None
+    except Exception as e:
+        logging.error(f"Ошибка при поиске типа для госномера {gos_nomer}: {e}")
+        return None
+
+
+# Файл: /google_sheets/sheets_api.py
+def create_repair_request(data: dict, driver_fio: str) -> int | None:
+    """
+    Создает новую заявку на ремонт в листе 'repair_requests'.
+    Возвращает ID созданной заявки.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return None
+    try:
+        worksheet = spreadsheet.worksheet("repair_requests")
+        # Генерируем новый ID
+        last_id = len(worksheet.get_all_values())
+        new_id = f"REQ-{last_id + 1:03d}"
+
+        request_row = [
+            new_id,
+            datetime.now().strftime('%d.%m.%Y'),
+            data.get('gos_nomer'),
+            driver_fio,
+            data.get('condition_rating'),
+            data.get('condition_text', '').split(' ', 1)[1],  # Убираем эмодзи
+            "Создана",  # Статус
+            # Остальные поля пустые
+            "", "", ""
+        ]
+        worksheet.append_row(request_row)
+        logging.info(f"Создана новая заявка на ремонт: {new_id} для {data.get('gos_nomer')}")
+        return new_id
+    except Exception as e:
+        logging.error(f"Ошибка при создании заявки на ремонт: {e}", exc_info=True)
+        return None
+
+
+def check_long_downtime():
+    """
+    Анализирует простой техники и обновляет статусы в to_tracker.
+    Вызывается ежедневно.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet:
+        logging.error("Контроль простоя: не удалось подключиться к Google Sheets.")
+        return
+
+    logging.info("--- Запуск ежедневной проверки длительного простоя ---")
+    try:
+        # --- 1. Получаем сырые данные о работе ---
+        worksheet_raw = spreadsheet.worksheet("raw_data")
+        all_raw_records = worksheet_raw.get_all_records()
+
+        # --- 2. Находим дату последней АКТИВНОСТИ для каждой машины ---
+        last_activity = {}
+        today = datetime.now()
+
+        for record in all_raw_records:
+            gos_nomer = record.get('Госномер')
+            if not gos_nomer:
+                continue
+
+            day_type = record.get('Тип дня')
+            # Активностью считаем только дни, когда была работа или ремонт
+            if day_type in ['work', 'work_repair', 'repair']:
+                try:
+                    record_date = datetime.strptime(record['Дата и время записи'].split(' ')[0], '%d.%m.%Y')
+
+                    # Если для этой машины уже есть дата, сравниваем и берем самую свежую
+                    if gos_nomer not in last_activity or record_date > last_activity[gos_nomer]:
+                        last_activity[gos_nomer] = record_date
+                except (ValueError, TypeError):
+                    continue
+
+        # --- 3. Проходим по всему парку в to_tracker и обновляем статусы ---
+        worksheet_tracker = spreadsheet.worksheet("to_tracker")
+        # get_all_records() - умный метод, берет только строки с данными
+        tracker_records = worksheet_tracker.get_all_records()
+
+        batch_updates = []
+        # enumerate(..., start=2), потому что get_all_records не включает шапку,
+        # а нумерация строк в таблице начинается с 1 (данные со 2-й).
+        for row_idx, record in enumerate(tracker_records, start=2):
+            gos_nomer = record.get('Госномер')
+            # Пропускаем пустые строки, которые get_all_records мог случайно захватить
+            if not gos_nomer:
+                continue
+
+            downtime_status = "ОК"  # Статус по умолчанию
+
+            if gos_nomer in last_activity:
+                days_inactive = (today - last_activity[gos_nomer]).days
+                if days_inactive >= 14:
+                    downtime_status = f"Простой > 14 дней"
+                elif days_inactive >= 7:
+                    downtime_status = f"Простой > 7 дней"
+            else:
+                # Если машина есть в трекере, но в raw_data по ней нет ВООБЩЕ записей о работе/ремонте
+                downtime_status = "Нет данных об активности"
+
+            # Готовим пакетное обновление для столбца F ("Статус простоя")
+            batch_updates.append({'range': f'F{row_idx}', 'values': [[downtime_status]]})
+
+        if batch_updates:
+            worksheet_tracker.batch_update(batch_updates)
+            logging.info("Статусы простоя в 'to_tracker' успешно обновлены.")
+        else:
+            logging.info("Не найдено техники для обновления статусов простоя.")
+
+    except Exception as e:
+        logging.error(f"Ошибка при проверке длительного простоя: {e}", exc_info=True)
+
+
+# Файл: /google_sheets/sheets_api.py
+
+def generate_morning_protocol() -> list | None:
+    """
+    Формирует комплексный утренний отчет ("Протокол совещания")
+    по состоянию всего парка техники с учетом сменности.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet:
+        logging.error("Утренний протокол: не удалось подключиться к Google Sheets.")
+        return None
+
+    logging.info("--- Запуск формирования утреннего протокола ---")
+    try:
+        # --- 1. Собираем все необходимые исходные данные ---
+        worksheet_handbook = spreadsheet.worksheet("handbook")
+        worksheet_raw = spreadsheet.worksheet("raw_data")
+
+        # Получаем полный список техники из справочника {'госномер': 'тип'}
+        all_vehicles = {row[0]: row[2] for row in worksheet_handbook.get("E2:G") if row and row[0]}
+        if not all_vehicles:
+            logging.warning("Справочник техники (handbook E:G) пуст. Отчет не может быть сформирован.")
+            return []
+
+        # Получаем данные по машинистам {'телефон': 'ФИО'}
+        driver_mapping = {normalize_phone(row[0]): row[1] for row in worksheet_handbook.get("I2:J")}
+
+        # Берем отчеты за последние 4 дня, чтобы надежно покрыть окно в 3 дня
+        today = datetime.now()
+        date_limit = today - timedelta(days=4)
+        all_raw_records = worksheet_raw.get_all_records()
+
+        # --- 2. Анализируем отчеты и определяем последнее состояние для каждой машины ---
+        # Структура: { 'госномер': {'date': объект_даты, 'status': "текст", 'details': "текст", 'has_night_shift_yesterday': True/False} }
+        last_statuses = {}
+        yesterday_str = (today - timedelta(days=1)).strftime('%d.%m.%Y')
+
+        for record in all_raw_records:
+            try:
+                # Преобразуем дату из строки в объект datetime для сравнений
+                record_date_obj = datetime.strptime(record['Дата и время записи'], '%d.%m.%Y %H:%M:%S')
+
+                # Пропускаем слишком старые записи
+                if record_date_obj.date() < date_limit.date():
+                    continue
+
+                gos_nomer = record.get('Госномер')
+                if not gos_nomer: continue
+
+                # Инициализируем запись, если видим машину впервые
+                if gos_nomer not in last_statuses:
+                    last_statuses[gos_nomer] = {'date': datetime.min, 'has_night_shift_yesterday': False}
+
+                # Определяем, была ли у машины ночная смена именно ВЧЕРА
+                shift = 'day' if record_date_obj.hour < 15 else 'night'
+                if record_date_obj.strftime('%d.%m.%Y') == yesterday_str and shift == 'night':
+                    last_statuses[gos_nomer]['has_night_shift_yesterday'] = True
+
+                # Обновляем последнее состояние, только если текущая запись свежее
+                if record_date_obj > last_statuses[gos_nomer]['date']:
+                    day_type = record.get('Тип дня')
+                    status = ""
+                    if day_type in ['work', 'work_repair']:
+                        status = "Работает"
+                    elif day_type == 'repair':
+                        status = "Ремонт"
+                    elif day_type == 'downtime':
+                        status = "Ожидание"
+                    else:
+                        continue
+
+                    driver_phone = normalize_phone(record.get('Телефон машиниста'))
+                    driver_fio = driver_mapping.get(driver_phone, str(record.get('Телефон машиниста')))
+                    hours = to_float(record.get('Часы работы', 0)) + to_float(record.get('Часы ремонта', 0))
+                    details = f"{driver_fio}, {hours:g} ч."
+
+                    last_statuses[gos_nomer].update({
+                        'date': record_date_obj,
+                        'status': status,
+                        'details': details
+                    })
+            except (ValueError, TypeError):
+                continue
+
+        # --- 3. Собираем итоговый отчет для КАЖДОЙ машины из парка ---
+        final_report = []
+        yesterday = today - timedelta(days=1)
+        three_days_ago = today - timedelta(days=3)
+
+        for gos_nomer in all_vehicles.keys():
+            report_line = {'gos_nomer': gos_nomer, 'status': '', 'details': ''}
+
+            if gos_nomer in last_statuses:
+                vehicle_status = last_statuses[gos_nomer]
+                # Если последний отчет был вчера
+                if vehicle_status['date'].date() == yesterday.date():
+                    report_line['status'] = vehicle_status['status']
+
+                    # Формируем "Решение" с учетом сменности
+                    if report_line['status'] == "Работает":
+                        shifts = 2 if vehicle_status.get('has_night_shift_yesterday') else 1
+                        report_line['details'] = f"Работает в {shifts} смен{'у' if shifts == 1 else 'ы'}"
+                    else:
+                        report_line['details'] = vehicle_status['details']
+                # Если отчета за вчера нет, но есть за последние 3 дня
+                elif vehicle_status['date'].date() >= three_days_ago.date():
+                    report_line['status'] = "Нет отчета"
+                    report_line['details'] = f"Последний отчет был {vehicle_status['date'].strftime('%d.%m')}"
+                # Если последний отчет был еще раньше
+                else:
+                    report_line['status'] = "Неопределен"
+                    report_line['details'] = "Нет данных более 3 дней"
+            else:
+                # Если по машине вообще никогда не было отчетов
+                report_line['status'] = "Неопределен"
+                report_line['details'] = "Нет данных в raw_data"
+
+            final_report.append(report_line)
+
+        # --- 4. Сортируем отчет в нужном порядке ---
+        status_order = {"Работает": 1, "Ремонт": 2, "Ожидание": 3, "Нет отчета": 4, "Неопределен": 5}
+        final_report.sort(key=lambda x: (status_order.get(x['status'], 99), x['gos_nomer']))
+
+        # --- 5. Записываем в таблицу ---
+        worksheet_report = spreadsheet.worksheet("Morning Report")
+        worksheet_report.clear()
+
+        rows_to_write = [['№', 'Тема', 'Статус', 'Решение']]
+        for i, line in enumerate(final_report, start=1):
+            rows_to_write.append([i, line['status'], line['gos_nomer'], line['details']])
+
+        worksheet_report.update('A1', rows_to_write)
+        logging.info("Утренний протокол успешно сформирован.")
+        return rows_to_write[1:]
+
+    except Exception as e:
+        logging.error(f"Ошибка при формировании утреннего протокола: {e}", exc_info=True)
+        return None
+
+
+# Файл: /google_sheets/sheets_api.py
+
+# Убедись, что в начале файла есть этот импорт
+from collections import defaultdict
+import gspread.utils
+
+
+# === ПОЛНЫЙ КОД ФУНКЦИИ generate_salary_report ДЛЯ ЗАМЕНЫ ===
+
+def generate_salary_report(month: int, year: int):
+    """
+    Генерирует или полностью перезаписывает зарплатный табель за указанный месяц
+    в формате "Матрица": Строки - дни, Столбцы - машинисты.
+    (Финальная, надежная версия с пакетным обновлением ячеек).
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet:
+        logging.error(f"Не удалось сгенерировать табель ЗП: нет подключения к Sheets.")
+        return "error"
+
+    report_sheet_name = f"ЗАРПЛАТА ({month:02d}.{year})"
+    logging.info(f"--- Запуск генерации табеля (матрица): {report_sheet_name} ---")
+    try:
+        # --- 1. Подготовка листа: создаем или очищаем ---
+        try:
+            worksheet_salary = spreadsheet.worksheet(report_sheet_name)
+            worksheet_salary.clear()
+        except gspread.exceptions.WorksheetNotFound:
+            worksheet_salary = spreadsheet.add_worksheet(title=report_sheet_name, rows="1000", cols="50")
+
+        # --- 2. Сбор и подготовка всех данных за нужный месяц ---
+        worksheet_raw = spreadsheet.worksheet("raw_data")
+        all_raw_records = worksheet_raw.get_all_records()
+
+        month_records = []
+        for record in all_raw_records:
+            try:
+                record_date = datetime.strptime(record['Дата и время записи'].split(' ')[0], '%d.%m.%Y')
+                if record_date.month == month and record_date.year == year:
+                    month_records.append(record)
+            except (ValueError, TypeError):
+                continue
+
+        if not month_records:
+            logging.warning(f"Нет данных в raw_data за {month:02d}.{year} для построения табеля.")
+            worksheet_salary.update('A1', [['Нет данных за этот период']])
+            # Код архивации (ниже) все равно должен выполниться
+        else:
+            # Группируем все записи по телефону и дню
+            driver_daily_data = defaultdict(lambda: defaultdict(list))
+            for record in month_records:
+                phone = normalize_phone(record.get('Телефон машиниста'))
+                if not phone: continue
+                day = datetime.strptime(record['Дата и время записи'].split(' ')[0], '%d.%m.%Y').day
+                driver_daily_data[phone][day].append({
+                    'gos_nomer': record.get('Госномер'),
+                    'work_h': to_float(record.get('Часы работы', 0)),
+                    'repair_h': to_float(record.get('Часы ремонта', 0))
+                })
+
+            # Получаем справочные данные
+            worksheet_handbook = spreadsheet.worksheet("handbook")
+            driver_mapping = {normalize_phone(row[0]): row[1] for row in worksheet_handbook.get("I2:J")}
+            rates_data = {row[0]: to_float(row[2]) for row in worksheet_handbook.get("A2:C")}
+            vehicle_types_map = {row[0]: row[2] for row in worksheet_handbook.get("E2:G")}
+            REPAIR_RATE = 250
+
+            # --- 3. Генерация отчета через пакетное обновление ---
+
+            active_drivers_phones = sorted(list(driver_daily_data.keys()))
+            active_drivers_fio = [driver_mapping.get(phone, f"+{phone}") for phone in active_drivers_phones]
+
+            # Готовим список всех обновлений, чтобы отправить их одной пачкой
+            batch_updates = []
+
+            # --- Формируем шапку ---
+            headers = ["Дата"] + active_drivers_fio
+            batch_updates.append({
+                'range': f'A1:{gspread.utils.rowcol_to_a1(1, len(headers))}',
+                'values': [headers]
+            })
+
+            # --- Заполняем тело таблицы (даты и часы) ---
+            days_in_month = (datetime(year, month + 1, 1) - timedelta(days=1)).day if month != 12 else 31
+
+            for day in range(1, days_in_month + 1):
+                row_index = day + 1
+                # Добавляем дату в столбец А
+                batch_updates.append({
+                    'range': f'A{row_index}',
+                    'values': [[f"{day:02d}.{month:02d}"]]
+                })
+
+                # Пробегаемся по машинистам (столбцам)
+                for col_index, phone in enumerate(active_drivers_phones, start=2):
+                    day_records = driver_daily_data[phone].get(day, [])
+                    total_hours_for_day = sum(r['work_h'] + r['repair_h'] for r in day_records)
+                    if total_hours_for_day > 0:
+                        batch_updates.append({
+                            'range': gspread.utils.rowcol_to_a1(row_index, col_index),
+                            'values': [[total_hours_for_day]]
+                        })
+
+            # --- Считаем и формируем итоги ---
+            row_after_days = 2 + days_in_month
+
+            total_work_hours_row = ["Итого рабочие часы"]
+            total_repair_hours_row = ["Итого ремонт/простой"]
+            final_salary_row = ["Итого З/П"]
+
+            for phone in active_drivers_phones:
+                total_work_h, total_repair_h, salary = 0, 0, 0
+                for day, records in driver_daily_data[phone].items():
+                    for record in records:
+                        work_h, repair_h = record['work_h'], record['repair_h']
+                        total_work_h += work_h
+                        total_repair_h += repair_h
+                        salary += repair_h * REPAIR_RATE
+                        gos_nomer = record['gos_nomer']
+                        if gos_nomer and work_h > 0:
+                            vehicle_type = vehicle_types_map.get(gos_nomer)
+                            rate = rates_data.get(vehicle_type, 0) if vehicle_type else 0
+                            salary += work_h * rate
+
+                total_work_hours_row.append(total_work_h if total_work_h > 0 else "")
+                total_repair_hours_row.append(total_repair_h if total_repair_h > 0 else "")
+                final_salary_row.append(f"{salary:,.2f} ₽".replace(',', ' '))
+
+            # Добавляем итоги в список обновлений
+            batch_updates.append({'range': f'A{row_after_days}', 'values': [total_work_hours_row]})
+            batch_updates.append({'range': f'A{row_after_days + 1}', 'values': [total_repair_hours_row]})
+            batch_updates.append({'range': f'A{row_after_days + 2}', 'values': [final_salary_row]})
+
+            # --- Отправляем все изменения одной командой ---
+            if batch_updates:
+                worksheet_salary.batch_update(batch_updates, value_input_option='USER_ENTERED')
+
+        # --- 4. АРХИВАЦИЯ (выполняется всегда) ---
+        logging.info("Проверка и удаление старых зарплатных листов...")
+        three_months_ago = (datetime.now().replace(day=1) - timedelta(days=90)).replace(day=1)
+        all_worksheets = spreadsheet.worksheets()
+        for worksheet in all_worksheets:
+            if worksheet.title.startswith("ЗАРПЛАТА (") and worksheet.title != report_sheet_name:
+                try:
+                    date_str = worksheet.title.split('(')[1].split(')')[0]
+                    sheet_date = datetime.strptime(f"01.{date_str}", '%d.%m.%Y')
+                    if sheet_date.date() < three_months_ago.date():
+                        spreadsheet.del_worksheet(worksheet)
+                        logging.info(f"Удален старый лист: {worksheet.title}")
+                except (ValueError, IndexError):
+                    continue
+
+        logging.info(f"Зарплатный табель '{report_sheet_name}' успешно сгенерирован/обновлен.")
+        return "success"
+
+    except Exception as e:
+        logging.error(f"Ошибка при генерации зарплатного табеля: {e}", exc_info=True)
+        return "error"
+
+
+# Файл: /google_sheets/sheets_api.py
+from collections import defaultdict
+import gspread.utils
+
+
+# === ПОЛНЫЙ КОД ФУНКЦИИ generate_tech_timesheet ДЛЯ ЗАМЕНЫ ===
+
+def generate_tech_timesheet(month: int, year: int):
+    """
+    Генерирует табель учета техники (день/ночь) с объединенными итогами.
+    (Оптимизированная версия с пакетными запросами).
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet:
+        logging.error(f"Не удалось сгенерировать табель техники: нет подключения к Sheets.")
+        return "error"
+
+    report_sheet_name = f"Табель ({month:02d}.{year})"
+    logging.info(f"--- Запуск генерации табеля техники: {report_sheet_name} ---")
+    try:
+        # --- 1. Подготовка листа ---
+        try:
+            worksheet = spreadsheet.worksheet(report_sheet_name)
+            worksheet.clear()
+        except gspread.exceptions.WorksheetNotFound:
+            worksheet = spreadsheet.add_worksheet(title=report_sheet_name, rows="100", cols="100")
+
+        # --- 2. Сбор и подготовка данных ---
+        worksheet_handbook = spreadsheet.worksheet("handbook")
+        worksheet_raw = spreadsheet.worksheet("raw_data")
+
+        all_vehicles_by_type = defaultdict(list)
+        all_vehicles_raw = worksheet_handbook.get("E2:G")
+        for row in all_vehicles_raw:
+            if row and row[0] and len(row) > 2 and row[2]:
+                all_vehicles_by_type[row[2]].append(row[0])
+
+        month_records = [
+            r for r in worksheet_raw.get_all_records()
+            if r.get('Дата и время записи') and
+               datetime.strptime(r['Дата и время записи'].split(' ')[0], '%d.%m.%Y').month == month and
+               datetime.strptime(r['Дата и время записи'].split(' ')[0], '%d.%m.%Y').year == year
+        ]
+
+        if not month_records:
+            worksheet.update('A1', [['Нет данных за этот период']])
+            logging.warning(f"Нет данных для табеля техники за {month:02d}.{year}.")
+            return "no_data"
+
+        # --- 3. Рисуем сложную шапку ---
+        headers1, headers2, headers3 = [""], [""], ["Дата"]
+        sorted_types = sorted(all_vehicles_by_type.keys())
+        all_sorted_vehicles = []
+        col_cursor = 2
+        header_merge_requests = []
+        sheet_id = worksheet.id
+
+        for v_type in sorted_types:
+            vehicles_in_type = sorted(all_vehicles_by_type[v_type])
+            if not vehicles_in_type: continue
+
+            all_sorted_vehicles.extend(vehicles_in_type)
+
+            headers1.append(v_type)
+            headers1.extend([""] * (len(vehicles_in_type) * 2 - 1))
+
+            if len(vehicles_in_type) > 1:
+                header_merge_requests.append({
+                    "mergeCells": {
+                        "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
+                                  "startColumnIndex": col_cursor - 1,
+                                  "endColumnIndex": col_cursor + len(vehicles_in_type) * 2 - 1},
+                        "mergeType": "MERGE_COLUMNS"
+                    }
+                })
+
+            for gos_nomer in vehicles_in_type:
+                headers2.append(gos_nomer)
+                headers2.append("")
+                header_merge_requests.append({
+                    "mergeCells": {
+                        "range": {"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": 2,
+                                  "startColumnIndex": col_cursor - 1, "endColumnIndex": col_cursor + 1},
+                        "mergeType": "MERGE_COLUMNS"
+                    }
+                })
+                headers3.extend(["день", "ночь"])
+                col_cursor += 2
+
+        worksheet.update('A1', [headers1, headers2, headers3])
+        if header_merge_requests:
+            spreadsheet.batch_update({'requests': header_merge_requests})
+
+        # --- 4. Заполняем тело таблицы ---
+        days_in_month = (datetime(year, month + 1, 1) - timedelta(days=1)).day if month != 12 else 31
+        body_batch_updates = []
+        for day in range(1, days_in_month + 1):
+            body_batch_updates.append({'range': f'A{day + 3}', 'values': [[f"{day:02d}.{month:02d}.{year}"]]})
+        for record in month_records:
+            day = datetime.strptime(record['Дата и время записи'].split(' ')[0], '%d.%m.%Y').day
+            gos_nomer = record.get('Госномер')
+            shift = 'day' if datetime.strptime(record['Дата и время записи'],
+                                               '%d.%m.%Y %H:%M:%S').hour < 15 else 'night'
+            hours = to_float(record.get('Часы работы', 0)) + to_float(record.get('Часы ремонта', 0))
+            if gos_nomer in all_sorted_vehicles and hours > 0:
+                col_offset = all_sorted_vehicles.index(gos_nomer) * 2
+                col_num = 2 + col_offset + (0 if shift == 'day' else 1)
+                body_batch_updates.append({'range': gspread.utils.rowcol_to_a1(day + 3, col_num), 'values': [[hours]]})
+        if body_batch_updates:
+            worksheet.batch_update(body_batch_updates, value_input_option='USER_ENTERED')
+
+        # --- 5. Добавляем итоги с пакетным обновлением ---
+        row_after_days = 4 + days_in_month
+        worksheet.update(f'A{row_after_days}', [["сумма"], ["сумма в рублях"]], value_input_option='USER_ENTERED')
+
+        rates_data = {row[0]: to_float(row[2]) for row in worksheet_handbook.get("A2:C")}
+        vehicle_types_map = {row[0]: row[2] for row in worksheet_handbook.get("E2:G")}
+
+        footer_batch_updates = []
+        footer_merge_requests = []
+        col_cursor = 2
+        for gos_nomer in all_sorted_vehicles:
+            footer_merge_requests.append({
+                "mergeCells": {
+                    "range": {"sheetId": sheet_id, "startRowIndex": row_after_days - 1, "endRowIndex": row_after_days,
+                              "startColumnIndex": col_cursor - 1, "endColumnIndex": col_cursor + 1},
+                    "mergeType": "MERGE_ALL"
+                }
+            })
+            footer_merge_requests.append({
+                "mergeCells": {
+                    "range": {"sheetId": sheet_id, "startRowIndex": row_after_days, "endRowIndex": row_after_days + 1,
+                              "startColumnIndex": col_cursor - 1, "endColumnIndex": col_cursor + 1},
+                    "mergeType": "MERGE_ALL"
+                }
+            })
+
+            day_col_letter = gspread.utils.rowcol_to_a1(1, col_cursor).rstrip('1')
+            night_col_letter = gspread.utils.rowcol_to_a1(1, col_cursor + 1).rstrip('1')
+
+            sum_hours_formula = f"=SUM({day_col_letter}4:{day_col_letter}{row_after_days - 1}) + SUM({night_col_letter}4:{night_col_letter}{row_after_days - 1})"
+            footer_batch_updates.append(
+                {'range': gspread.utils.rowcol_to_a1(row_after_days, col_cursor), 'values': [[sum_hours_formula]]})
+
+            vehicle_type = vehicle_types_map.get(gos_nomer)
+            rate = rates_data.get(vehicle_type, 0) if vehicle_type else 0
+            sum_money_formula = f"={gspread.utils.rowcol_to_a1(row_after_days, col_cursor)} * {rate}"
+            footer_batch_updates.append(
+                {'range': gspread.utils.rowcol_to_a1(row_after_days + 1, col_cursor), 'values': [[sum_money_formula]]})
+
+            col_cursor += 2
+
+        if footer_merge_requests:
+            spreadsheet.batch_update({'requests': footer_merge_requests})
+        if footer_batch_updates:
+            worksheet.batch_update(footer_batch_updates, value_input_option='USER_ENTERED')
+
+        logging.info(f"Табель техники '{report_sheet_name}' (день/ночь) успешно сгенерирован.")
+        return "success"
+    except Exception as e:
+        logging.error(f"Ошибка при генерации табеля техники: {e}", exc_info=True)
+        return "error"
+
+
+# Файл: /google_sheets/sheets_api.py
+
+# === БЛОК 7: Функции для контроля простоя машинистов ===
+
+# Файл: /google_sheets/sheets_api.py
+
+# === ПОЛНОСТЬЮ ЗАМЕНИТЕ ЭТУ ФУНКЦИЮ ===
+def check_driver_inactivity() -> list[dict]:
+    """
+    Анализирует активность машинистов и обновляет их статусы в handbook.
+    (Исправленная версия с get_all_values).
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet:
+        logging.error("Контроль простоя машинистов: нет подключения.")
+        return []
+
+    logging.info("--- Запуск ежедневной проверки простоя машинистов ---")
+    try:
+        worksheet_handbook = spreadsheet.worksheet("handbook")
+        worksheet_raw = spreadsheet.worksheet("raw_data")
+
+        # === ИЗМЕНЕНИЕ: Используем get_all_values() ===
+        # Получаем все данные как простой список списков
+        handbook_data = worksheet_handbook.get_all_values()
+
+        # Преобразуем его в список словарей вручную, беря только нужные столбцы
+        # I (индекс 8) - Телефон, J (индекс 9) - ФИО
+        all_drivers = []
+        for i, row in enumerate(handbook_data):
+            if i == 0: continue  # Пропускаем шапку
+            if len(row) > 9 and row[8]:  # Если есть телефон в колонке I
+                all_drivers.append({
+                    'row_num': i + 1,
+                    'phone': row[8],
+                    'name': row[9] if len(row) > 9 else ''
+                })
+
+        all_raw_records = worksheet_raw.get_all_records()
+
+        # 1. Находим дату последнего отчета (этот блок без изменений)
+        last_report_dates = {}
+        for record in all_raw_records:
+            phone_raw = record.get('Телефон машиниста')
+            if not phone_raw: continue
+            phone = normalize_phone(phone_raw)
+            try:
+                record_date = datetime.strptime(record['Дата и время записи'].split(' ')[0], '%d.%m.%Y')
+                if phone not in last_report_dates or record_date > last_report_dates[phone]:
+                    last_report_dates[phone] = record_date
+            except (ValueError, TypeError):
+                continue
+
+        # 2. Обновляем статусы и собираем список для уведомлений
+        today = datetime.now()
+        batch_updates = []
+        problem_drivers = []
+
+        for driver in all_drivers:
+            phone_normalized = normalize_phone(driver['phone'])
+            status = "Активен"
+            days_inactive = -1
+
+            if phone_normalized in last_report_dates:
+                days_inactive = (today - last_report_dates[phone_normalized]).days
+                if days_inactive >= 14:
+                    status = "Риск ухода (Красная зона)"
+                elif days_inactive >= 7:
+                    status = "В простое (Желтая зона)"
+            else:
+                status = "Нет данных об активности"
+
+            # Готовим обновление для столбца K (11-й столбец)
+            batch_updates.append({
+                'range': f"K{driver['row_num']}",
+                'values': [[status]]
+            })
+
+            if status != "Активен":
+                problem_drivers.append({
+                    'phone': driver['phone'],
+                    'name': driver['name'],
+                    'status': status,
+                    'days': days_inactive if days_inactive != -1 else 'N/A'
+                })
+
+        if batch_updates:
+            worksheet_handbook.batch_update(batch_updates)
+            logging.info("Статусы занятости машинистов в handbook обновлены.")
+
+        return problem_drivers
+
+    except Exception as e:
+        logging.error(f"Ошибка при проверке простоя машинистов: {e}", exc_info=True)
+        return []
+
+
+def update_driver_availability(phone: str, is_ready: bool):
+    """Обновляет статус машиниста в handbook после его ответа."""
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return
+    try:
+        worksheet = spreadsheet.worksheet("handbook")
+        phone_normalized = normalize_phone(phone)
+
+        # Находим строку по номеру телефона
+        cell = worksheet.find(phone, in_column=9)  # Ищем в колонке I
+        if not cell:
+            # Альтернативный поиск, если в таблице номер без +
+            all_phones = worksheet.get('I2:I')
+            for i, p_row in enumerate(all_phones, start=2):
+                if p_row and normalize_phone(p_row[0]) == phone_normalized:
+                    cell = worksheet.cell(i, 9)
+                    break
+
+        if cell:
+            new_status = "Готов к работе" if is_ready else "Не готов (личные причины)"
+            worksheet.update_cell(cell.row, 11, new_status)  # Обновляем статус в колонке K
+            logging.info(f"Обновлен статус доступности для {phone} на '{new_status}'")
+
+    except Exception as e:
+        logging.error(f"Ошибка при обновлении доступности машиниста {phone}: {e}")

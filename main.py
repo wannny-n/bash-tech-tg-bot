@@ -14,7 +14,8 @@ from config import BOT_TOKEN
 from db.database import init_db
 from handlers import common, driver, mechanic, manager, accountant, admin
 from scheduler.tasks import scheduler, scheduled_job_wrapper, morning_summary_job_wrapper, daily_report_job_wrapper, \
-    weekly_trip_report_job_wrapper, daily_reminder_job_wrapper
+    weekly_trip_report_job_wrapper, daily_reminder_job_wrapper, daily_salary_update_job_wrapper, \
+    daily_tech_timesheet_update_job_wrapper, driver_inactivity_check_job_wrapper
 
 
 async def main() -> None:
@@ -41,12 +42,12 @@ async def main() -> None:
 
     logging.info("Инициализация базы данных...")
     init_db()
-    #proxy_url = "http://proxy.server:3128"
-    #session = AiohttpSession(proxy=proxy_url)
+    proxy_url = "http://proxy.server:3128"
+    session = AiohttpSession(proxy=proxy_url)
     bot = Bot(
         token=BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-        #session = session
+        session = session
     )
     dp = Dispatcher()
 
@@ -75,8 +76,8 @@ async def main() -> None:
     scheduler.add_job(
         daily_report_job_wrapper,
         trigger='cron',
-        hour=20,
-        minute=28,
+        hour=17,
+        minute=2,
         kwargs={'bot': bot}  # <-- УБЕДИТЕСЬ, ЧТО ЭТА СТРОКА ДОБАВЛЕНА
     )
     scheduler.add_job(
@@ -86,6 +87,16 @@ async def main() -> None:
     scheduler.add_job(
         daily_reminder_job_wrapper,
         trigger='cron', hour=20, minute=42, # Каждый день в 18:00 по МСК
+        kwargs={'bot': bot}
+    )
+    scheduler.add_job(
+        daily_salary_update_job_wrapper,
+        trigger='cron', hour=18, minute=48  # Каждый день в 7 утра
+    )
+    scheduler.add_job(daily_tech_timesheet_update_job_wrapper, trigger='cron', hour=22, minute=53)
+    scheduler.add_job(
+        driver_inactivity_check_job_wrapper,
+        trigger='cron', hour=23, minute=16,  # Понедельник и Четверг в 11:00
         kwargs={'bot': bot}
     )
 

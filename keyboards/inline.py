@@ -65,15 +65,23 @@ def get_vehicles_for_to_keyboard(vehicles: list[dict]):
     return builder.as_markup()
 
 
+# Файл: /keyboards/inline.py
+
 def get_to_types_keyboard():
     """Создает клавиатуру для выбора типа проведенного ТО."""
     builder = InlineKeyboardBuilder()
-    to_types = ["ТО-250", "ТО-500", "ТО-750", "ТО-1000", "ТО-2000"]
-    for to_type in to_types:
-        builder.button(text=to_type, callback_data=SelectTOType(to_type=to_type))
+    # === ИЗМЕНЕНИЕ: Используем формат "250 ч" в тексте и просто "250" в данных ===
+    to_types = [
+        "250", "500", "750", "1000", "1250",
+        "1500", "1750", "2000"
+    ]
+    for to_type_value in to_types:
+        builder.button(
+            text=f"ТО-{to_type_value} ч", # Текст для пользователя
+            callback_data=SelectTOType(to_type=to_type_value) # Данные для кода
+        )
     builder.adjust(2)
     return builder.as_markup()
-
 # Файл: /keyboards/inline.py
 # ...
 
@@ -85,4 +93,45 @@ def get_shift_keyboard():
     builder = InlineKeyboardBuilder()
     builder.button(text="☀️ День", callback_data=ShiftCallback(type="day"))
     builder.button(text="🌙 Ночь", callback_data=ShiftCallback(type="night"))
+    return builder.as_markup()
+
+
+# Файл: /keyboards/inline.py
+# ... (код других CallbackData) ...
+
+class ConditionCallback(CallbackData, prefix="cond"):
+    rating: int  # Оценка от 1 до 5
+
+
+# ... (код других функций для клавиатур) ...
+
+def get_condition_keyboard():
+    """Создает клавиатуру для оценки состояния техники."""
+    builder = InlineKeyboardBuilder()
+    # Тексты берем прямо из ТЗ
+    conditions = {
+        5: "✅ Состояние отличное",
+        4: "🔄 На ходу, требует обслуживания",
+        3: "🔧 На ходу, но требует ремонта",
+        2: "⚠️ Не на ходу, требует ремонта",
+        1: "❌ Не на ходу, требует капитального ремонта"
+    }
+    # Добавляем кнопки в порядке от 5 до 1
+    for rating, text in sorted(conditions.items(), reverse=True):
+        builder.button(text=text, callback_data=ConditionCallback(rating=rating))
+
+    builder.adjust(1)  # Все кнопки в один столбец
+    return builder.as_markup()
+
+# Файл: /keyboards/inline.py
+# ... (код других CallbackData)
+
+class DriverAvailabilityCallback(CallbackData, prefix="driver_avail"):
+    is_ready: str # "yes" или "no"
+
+def get_driver_availability_keyboard():
+    """Клавиатура для ответа машиниста, готов ли он работать."""
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Да, готов выйти", callback_data=DriverAvailabilityCallback(is_ready="yes"))
+    builder.button(text="❌ Нет, пока не могу", callback_data=DriverAvailabilityCallback(is_ready="no"))
     return builder.as_markup()

@@ -79,3 +79,25 @@ def delete_user_by_id(user_id: int) -> int:
         cursor.execute('DELETE FROM users WHERE user_id = ?', (user_id,))
         conn.commit()
         return cursor.rowcount # Возвращает количество удаленных строк (0 или 1)
+def get_user_by_phone(phone_number: str) -> tuple | None:
+    """Находит пользователя по номеру телефона."""
+    # Нормализуем телефон для поиска
+    phone_to_find = normalize_phone(phone_number)
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        # Нам нужно перебрать всех, так как в базе телефон с +, а ищем без
+        cursor.execute("SELECT user_id, phone_number FROM users")
+        all_users = cursor.fetchall()
+        for user in all_users:
+            if normalize_phone(user[1]) == phone_to_find:
+                return user
+        return None
+
+# Вспомогательная функция, если ее еще нет
+def normalize_phone(phone: str) -> str:
+    clean_phone = ''.join(filter(str.isdigit, str(phone)))
+    if len(clean_phone) == 11 and (clean_phone.startswith('7') or clean_phone.startswith('8')):
+        return '7' + clean_phone[1:]
+    if len(clean_phone) == 10:
+        return '7' + clean_phone
+    return clean_phone

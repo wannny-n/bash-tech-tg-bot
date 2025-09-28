@@ -15,12 +15,15 @@ class ReportState(StatesGroup):
     entering_repair_hours = State()
     entering_fuel = State()
     choosing_downtime_type = State()
+    choosing_condition = State()
 
 # Файл: /utils/states.py
 class MarkTOState(StatesGroup):
     choosing_vehicle_type = State() # <-- НОВОЕ
     choosing_vehicle = State()
     choosing_to_type = State()
+    entering_fact_data = State()  # <-- ДОБАВЬТЕ ЭТУ СТРОКУ
+    entering_comment = State()  # <-- И ЭТУ
 
 # Файл: /utils/states.py
 class AddContragentState(StatesGroup):

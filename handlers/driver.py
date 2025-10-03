@@ -45,7 +45,14 @@ class WaybillDecision(CallbackData, prefix="wb_decision"):
     action: str
     driver_id: int
 
+class MileageCallback(CallbackData, prefix="mileage"):
+    has_mileage: bool
 
+def get_mileage_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Да, были", callback_data=MileageCallback(has_mileage=True))
+    builder.button(text="❌ Нет, не было", callback_data=MileageCallback(has_mileage=False))
+    return builder.as_markup()
 def get_shift_keyboard():
     builder = InlineKeyboardBuilder()
     builder.button(text="☀️ День", callback_data=ShiftCallback(type="day"))
@@ -122,18 +129,17 @@ async def show_monthly_summary(chat_id: int, user_id: int, bot: Bot):
         f"  - Начислено: <b>{summary.get('earned_rub', 0):,}</b> руб.\n\n"
         f"<b><u>Командировочные:</u></b>\n"
         f"  - Всего начислено: <b>{summary.get('trip_total_accrued', 0):,}</b> руб.\n"
+        f"  - Из них дорожные: <b>{summary.get('mileage',0):,}</b> руб.\n"
         f"  - Выплачено: <b>{summary.get('trip_total_paid', 0):,}</b> руб.\n"
         f"  - <b>Остаток к выплате: {summary.get('trip_balance', 0):,} руб.</b>"
     ).replace(',', ' ')
 
     await bot.send_message(chat_id, summary_text)
 
+
 # === БЛОК 2: ДИАЛОГ СДАЧИ ЕЖЕДНЕВНОГО ОТЧЕТА (FSM) ===
 
 async def go_to_condition_assessment(message: Union[Message, CallbackQuery], state: FSMContext, bot: Bot):
-    """
-    Переводит диалог на шаг оценки состояния техники или завершает его.
-    """
     target_message = message if isinstance(message, Message) else message.message
     user_data = await state.get_data()
 
@@ -144,6 +150,7 @@ async def go_to_condition_assessment(message: Union[Message, CallbackQuery], sta
         )
         await state.set_state(ReportState.choosing_condition)
     else:
+        # Эта ветка для случаев без техники (например, выходной)
         await process_final_data(target_message, state, bot)
 
 
@@ -198,16 +205,18 @@ async def handle_vehicle_choice(query: CallbackQuery, callback_data: VehicleCall
 
 
 @router.callback_query(ReportState.choosing_day_type, DayTypeCallback.filter())
-async def handle_day_type(query: CallbackQuery, callback_data: DayTypeCallback, state: FSMContext, bot: Bot):
+async def handle_day_type(query: CallbackQuery, callback_data: DayTypeCallback, state: FSMContext):
     day_type_text = ""
     for row in query.message.reply_markup.inline_keyboard:
-        button = row[0]
-        if button.callback_data == callback_data.pack():
-            day_type_text = button.text
-            break
+        for button in row:
+            if button.callback_data == callback_data.pack():
+                day_type_text = button.text
+                break
     await query.message.edit_text(f"Вы выбрали: {day_type_text}")
+
     day_type = callback_data.type
     await state.update_data(day_type=day_type)
+
     if day_type == "work":
         await query.message.answer("Сколько всего часов отработали?")
         await state.set_state(ReportState.entering_work_hours)
@@ -221,8 +230,8 @@ async def handle_day_type(query: CallbackQuery, callback_data: DayTypeCallback, 
         await query.message.answer("Вы остаетесь на объекте или уезжаете домой?", reply_markup=get_downtime_keyboard())
         await state.set_state(ReportState.choosing_downtime_type)
     elif day_type == "day_off":
-        await state.update_data(status="В")
-        await go_to_condition_assessment(query, state,bot)
+        await state.update_data(status="В", mileage=0)  # У выходного нет пробега
+        await process_final_data(query, state, bot=query.bot)  # Сразу завершаем
 
 
 @router.message(ReportState.entering_work_hours, F.text)
@@ -245,7 +254,7 @@ async def handle_work_hours(message: Message, state: FSMContext):
 
 
 @router.message(ReportState.entering_repair_hours, F.text)
-async def handle_repair_hours(message: Message, state: FSMContext, bot: Bot):
+async def handle_repair_hours(message: Message, state: FSMContext):
     try:
         hours = sheets_api.to_float(message.text)
         await state.update_data(repair_hours=hours)
@@ -253,47 +262,84 @@ async def handle_repair_hours(message: Message, state: FSMContext, bot: Bot):
         total_hours = data.get("work_hours", 0) + hours
         if total_hours > 12:
             await message.answer("❗️ Внимание! Сумма часов за день превышает 12. (Данные приняты)")
+
         if data.get("day_type") == "work_repair":
             await message.answer("Сколько топлива заправили (л)? Если не заправляли, введите 0.")
             await state.set_state(ReportState.entering_fuel)
         else:
             await state.update_data(work_hours=0, fuel=0)
-            await go_to_condition_assessment(message, state, bot)
+            await message.answer(
+                "Были ли у вас сегодня дорожные (поездка в сервис, домой/на базу)?",
+                reply_markup=get_mileage_keyboard()
+            )
+            await state.set_state(ReportState.asking_about_mileage)
     except ValueError:
         await message.answer("Пожалуйста, введите число.")
 
 
 @router.message(ReportState.entering_fuel, F.text)
-async def handle_fuel(message: Message, state: FSMContext, bot: Bot):
+async def handle_fuel(message: Message, state: FSMContext):
     try:
         fuel = sheets_api.to_float(message.text)
         await state.update_data(fuel=fuel)
-        await go_to_condition_assessment(message, state, bot)
+        await message.answer(
+            "Были ли у вас сегодня дорожные (пробег между объектами, поездка домой/на базу)?",
+            reply_markup=get_mileage_keyboard()
+        )
+        await state.set_state(ReportState.asking_about_mileage)
     except ValueError:
         await message.answer("Пожалуйста, введите число.")
 
 
-@router.callback_query(ReportState.choosing_downtime_type, DowntimeCallback.filter())
-async def handle_downtime(query: CallbackQuery, callback_data: DowntimeCallback, state: FSMContext, bot: Bot):
-    status = "ПО" if callback_data.type == "on_site" else "П"
-    await state.update_data(status=status)
-    await query.message.edit_text(f"Понятно, статус: {'Простой на Объекте' if status == 'ПО' else 'Простой'}")
+@router.callback_query(ReportState.asking_about_mileage, MileageCallback.filter(F.has_mileage == True))
+async def ask_for_mileage(query: CallbackQuery, state: FSMContext):
+    await query.message.edit_text("Введите общий пробег за сегодня в километрах (только число):")
+    await state.set_state(ReportState.entering_mileage)
+
+
+@router.callback_query(ReportState.asking_about_mileage, MileageCallback.filter(F.has_mileage == False))
+async def no_mileage(query: CallbackQuery, state: FSMContext, bot: Bot):
+    await state.update_data(mileage=0)
+    await query.message.edit_text("Понятно, дорожных не было.")
     await go_to_condition_assessment(query, state, bot)
 
 
+@router.message(ReportState.entering_mileage, F.text)
+async def handle_mileage(message: Message, state: FSMContext, bot: Bot):
+    try:
+        mileage = sheets_api.to_float(message.text)
+        await state.update_data(mileage=mileage)
+        await message.answer(f"Принято: {mileage} км.")
+        await go_to_condition_assessment(message, state, bot)
+    except ValueError:
+        await message.answer("Пожалуйста, введите число (например, 150).")
+
+
+@router.callback_query(ReportState.choosing_downtime_type, DowntimeCallback.filter())
+async def handle_downtime(query: CallbackQuery, callback_data: DowntimeCallback, state: FSMContext):
+    status = "ПО" if callback_data.type == "on_site" else "П"
+    await state.update_data(status=status)
+    await query.message.edit_text(f"Понятно, статус: {'Простой на Объекте' if status == 'ПО' else 'Простой'}")
+    await query.message.answer(
+        "Были ли у вас сегодня дорожные (поездка домой/на базу)?",
+        reply_markup=get_mileage_keyboard()
+    )
+    await state.set_state(ReportState.asking_about_mileage)
+
+
 @router.callback_query(ReportState.choosing_condition, ConditionCallback.filter())
-async def handle_condition_assessment(query: CallbackQuery, callback_data: ConditionCallback, state: FSMContext, bot: Bot):
+async def handle_condition_assessment(query: CallbackQuery, callback_data: ConditionCallback, state: FSMContext,
+                                      bot: Bot):
     rating = callback_data.rating
     condition_text = ""
     for row in query.message.reply_markup.inline_keyboard:
-        button = row[0]
-        if button.callback_data == callback_data.pack():
-            condition_text = button.text.strip()
-            break
+        for button in row:
+            if button.callback_data == callback_data.pack():
+                condition_text = button.text.strip()
+                break
     await state.update_data(condition_rating=rating, condition_text=condition_text)
     await query.message.edit_text(f"Ваша оценка: <b>{condition_text}</b>")
     await process_final_data(query, state, bot)
-
 
 # === БЛОК 3: ДИАЛОГ СДАЧИ ПУТЕВОГО ЛИСТА (FSM) ===
 

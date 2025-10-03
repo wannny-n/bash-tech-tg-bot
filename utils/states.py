@@ -16,6 +16,8 @@ class ReportState(StatesGroup):
     entering_fuel = State()
     choosing_downtime_type = State()
     choosing_condition = State()
+    asking_about_mileage = State()  # <-- НОВОЕ
+    entering_mileage = State()
 
 # Файл: /utils/states.py
 class MarkTOState(StatesGroup):

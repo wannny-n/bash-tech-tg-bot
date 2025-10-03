@@ -14,7 +14,7 @@ import gspread.utils
 CREDENTIALS_FILE = 'credentials.json'
 SPREADSHEET_NAME = 'Учет Спецтехники'
 TRIP_PAYMENT_RATE = 850  # Новая ставка командировочных
-
+KM_RATE = 5.5
 # --- Глобальная переменная для хранения подключения ---
 sh = None
 
@@ -65,6 +65,8 @@ def normalize_phone(phone: str) -> str:
 
 # Файл: /google_sheets/sheets_api.py
 
+# Файл: /google_sheets/sheets_api.py
+
 def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: datetime | None = None,
                      shift: str | None = None):
     """
@@ -96,27 +98,22 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
         realization_sum = 0
 
         if gos_nomer:
-            # Ищем контракт для этого госномера
             for contract in all_contracts:
                 if contract.get('Госномер') == gos_nomer:
-                    # Нашли! Теперь проверяем, активен ли он.
                     is_active = False
                     try:
                         start_date = datetime.strptime(contract.get('Дата начала'), '%d.%m.%Y')
                         end_date_str = contract.get('Дата завершения')
                         end_date = datetime.strptime(end_date_str, '%d.%m.%Y') if end_date_str else datetime.max
-
-                        # Если отчетная дата попадает в период действия контракта
                         if start_date <= report_date_obj < end_date and contract.get('Статус') == 'В работе':
                             is_active = True
                     except (ValueError, TypeError):
-                        is_active = False  # Если даты кривые, считаем неактивным
-
+                        is_active = False
                     if is_active:
                         contragent_name = contract.get('Контрагент')
                         rate = to_float(contract.get('Ставка часа'))
                         realization_sum = work_hours * rate
-                        break  # Нашли первый активный контракт, выходим
+                        break
 
         # --- 3. Формируем и записываем полную строку ---
         row_to_insert = [
@@ -128,9 +125,10 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
             work_hours,
             to_float(report_data.get('fuel', 0)),
             report_data.get('status', ''),
-            contragent_name,  # <-- Рассчитанное значение
-            realization_sum,  # <-- Рассчитанное значение
-            report_data.get('condition_rating', '')
+            contragent_name,
+            realization_sum,
+            report_data.get('condition_rating', ''),
+            to_float(report_data.get('mileage', 0))  # <-- НОВАЯ СТРОКА ДЛЯ ПРОБЕГА
         ]
 
         worksheet_raw.append_row(row_to_insert, value_input_option='USER_ENTERED')
@@ -142,6 +140,7 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
         logging.error(f"Произошла ошибка при записи в лист 'raw_data': {e}", exc_info=True)
         return False
 
+# Файл: /google_sheets/sheets_api.py
 
 # Файл: /google_sheets/sheets_api.py
 
@@ -151,14 +150,14 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
 
 def get_driver_monthly_summary(user_phone: str) -> dict | None:
     """
-    Считает итоговую сводку для машиниста. Зарплату и НАЧИСЛЕНИЕ командировочных
-    считает из raw_data, а ВЫПЛАТЫ по командировочным берет из 'commandirovochnye'.
-    (Версия с исправленной логикой подсчета выплат на стыке месяцев).
+    Считает итоговую сводку для машиниста. Зарплату считает из raw_data.
+    Командировочные = (суточные за каждый день) + (дорожные за пробег).
+    Выплаты по-прежнему берет из 'commandirovochnye'.
     """
     spreadsheet = get_spreadsheet()
     if not spreadsheet: return None
     try:
-        # --- Блок 1: Расчет ЗП и начисление командировочных (без изменений) ---
+        # --- Блок 1: Расчет ЗП и сбор данных для командировочных ---
         worksheet_raw = spreadsheet.worksheet("raw_data")
         all_raw_records = worksheet_raw.get_all_records()
         current_month, current_year = datetime.now().month, datetime.now().year
@@ -175,7 +174,7 @@ def get_driver_monthly_summary(user_phone: str) -> dict | None:
             except (ValueError, TypeError):
                 continue
 
-        # Расчет ЗП
+        # Расчет ЗП (без изменений)
         worksheet_handbook = spreadsheet.worksheet("handbook")
         rates_data = {row[0]: to_float(row[2]) for row in worksheet_handbook.get("A2:C") if len(row) > 2 and row[0]}
         vehicle_types_map = {row[0]: row[2] for row in worksheet_handbook.get("E2:G") if len(row) > 2 and row[0]}
@@ -193,35 +192,44 @@ def get_driver_monthly_summary(user_phone: str) -> dict | None:
                     base_rate = rates_data.get(vehicle_type, 0)
                     earned_rub += work_hours * base_rate
 
-        # Начисление командировочных
-        trip_days = {rec['Дата и время записи'].split(' ')[0] for rec in driver_records_current_month if
-                     rec.get('Тип дня') in ['work', 'work_repair', 'repair'] or rec.get('Статус') == 'ПО'}
-        total_accrued_trip = len(trip_days) * TRIP_PAYMENT_RATE
+        # --- Блок 2: Расчет КОМАНДИРОВОЧНЫХ (НОВАЯ ЛОГИКА С ДОРОЖНЫМИ) ---
 
-        # --- Блок 2: Расчет ВЫПЛАТ по командировочным (ИСПРАВЛЕННАЯ ЛОГИКА) ---
+        # Находим уникальные дни, за которые положены суточные
+        trip_days = set()
+        for record in driver_records_current_month:
+            day_type = record.get('Тип дня')
+            status = record.get('Статус')
+            if day_type in ['work', 'work_repair', 'repair'] or status == 'ПО':
+                trip_days.add(record['Дата и время записи'].split(' ')[0])
+
+        # Считаем сумму суточных
+        accrued_base_trip = len(trip_days) * TRIP_PAYMENT_RATE
+
+        # Считаем сумму дорожных за весь пробег в месяце
+        # ВАЖНО: Убедитесь, что столбец в таблице называется именно "Пробег (км)"
+        total_mileage = sum(to_float(rec.get('Пробег (км)', 0)) for rec in driver_records_current_month)
+        accrued_mileage_payment = total_mileage * KM_RATE
+
+        # Итого начислено
+        total_accrued_trip = accrued_base_trip + accrued_mileage_payment
+
+        # --- Блок 3: Расчет ВЫПЛАТ (без изменений) ---
         worksheet_trips = spreadsheet.worksheet("commandirovochnye")
         all_trip_records = worksheet_trips.get_all_records()
-
         total_paid_trip = 0
         for record in all_trip_records:
             try:
                 phone_from_sheet = normalize_phone(record.get('Телефон машиниста'))
-
-                # <<< ИЗМЕНЕНИЕ: Берем дату ОКОНЧАНИЯ периода >>>
-                period_str = record.get('Период отчета')
-                if not period_str or ' - ' not in period_str:
-                    continue
+                period_str = record.get('Период отчета', '')
+                if ' - ' not in period_str: continue
                 period_end_date = datetime.strptime(period_str.split(' - ')[1], '%d.%m.%Y')
 
-                # <<< ИЗМЕНЕНИЕ: Сравниваем с текущим месяцем по ДАТЕ ОКОНЧАНИЯ >>>
                 if (phone_from_sheet == phone_to_find_normalized and
                         period_end_date.month == current_month and
                         period_end_date.year == current_year and
                         record.get('Статус') == 'Оплачен'):
-                    payment_sum = to_float(record.get('Сумма к выплате (руб)'))
-                    total_paid_trip += payment_sum
+                    total_paid_trip += to_float(record.get('Сумма к выплате (руб)'))
             except (ValueError, TypeError, AttributeError, IndexError):
-                # IndexError на случай, если в 'Период отчета' нет ' - '
                 continue
 
         balance_trip = total_accrued_trip - total_paid_trip
@@ -231,12 +239,12 @@ def get_driver_monthly_summary(user_phone: str) -> dict | None:
             "earned_rub": int(earned_rub),
             "trip_total_accrued": int(total_accrued_trip),
             "trip_total_paid": int(total_paid_trip),
-            "trip_balance": int(balance_trip)
+            "trip_balance": int(balance_trip),
+            "mileage": int(accrued_mileage_payment)
         }
     except Exception as e:
         logging.error(f"Критическая ошибка при получении сводки для {user_phone}: {e}", exc_info=True)
         return None
-
 
 # === БЛОК 3: Функции для Механика и Админа (Управление техникой) ===
 def get_vehicles_for_to() -> list[dict]:
@@ -2051,112 +2059,98 @@ def recalculate_realization_for_vehicle(gos_nomer: str, from_date: datetime):
 def update_trip_payment_report():
     """
     (ДЛЯ ПЛАНИРОВЩИКА) Ежедневно обновляет отчет по командировочным.
-    - Обновляет существующие неоплаченные записи за текущий месяц.
-    - Добавляет новые записи, если их нет.
-    - Архивирует (удаляет) старые оплаченные записи.
+    Считает командировочные = (суточные * дни) + (дорожные * пробег).
     """
     spreadsheet = get_spreadsheet()
     if not spreadsheet:
         logging.error("Отчет по командировочным: нет подключения.")
         return False
 
-    logging.info("--- Запуск ежедневного обновления отчета по командировочным ---")
+    logging.info("--- Запуск ежедневного обновления отчета по командировочным (с дорожными) ---")
     try:
         worksheet_report = spreadsheet.worksheet("commandirovochnye")
         all_report_data = worksheet_report.get_all_values()
 
-        # --- 1. Архивируем старые оплаченные записи (НОВАЯ ЛОГИКА) ---
-        # Удаляем, только если с ДАТЫ ОКОНЧАНИЯ периода прошло > 30 дней
+        # --- 1. Архивируем старые оплаченные записи ---
         today = datetime.now()
         thirty_days_ago = today - timedelta(days=30)
         rows_to_delete = []
-
-        # Начинаем с 1, так как all_report_data[0] - это шапка
         for i, row in enumerate(all_report_data[1:], start=2):
-            # Проверяем, что строка полная и содержит статус
             if len(row) >= 6 and row[5] == 'Оплачен':
                 try:
-                    # Берем дату ОКОНЧАНИЯ периода
                     period_end_date_str = row[0].split(' - ')[1]
                     period_end_date = datetime.strptime(period_end_date_str, '%d.%m.%Y')
-
-                    # Если дата окончания была больше месяца назад, помечаем на удаление
                     if period_end_date < thirty_days_ago:
                         rows_to_delete.append(i)
                 except (ValueError, TypeError, IndexError):
                     continue
-
         if rows_to_delete:
-            # Удаляем строки с конца, чтобы не сбить индексы
             for row_index in sorted(rows_to_delete, reverse=True):
                 worksheet_report.delete_rows(row_index)
             logging.info(f"Архивировано {len(rows_to_delete)} старых оплаченных записей.")
-            # Перечитываем данные после удаления
             all_report_data = worksheet_report.get_all_values()
 
         # --- 2. Собираем свежие данные из raw_data за ТЕКУЩИЙ МЕСЯЦ ---
         worksheet_raw = spreadsheet.worksheet("raw_data")
         all_raw_records = worksheet_raw.get_all_records()
-
-        monthly_trip_days = defaultdict(set)
         current_month, current_year = today.month, today.year
+
+        # --- 3. Группируем данные по неделям, считая дни и пробег ---
+        periods_data = defaultdict(lambda: defaultdict(lambda: {'unique_days': set(), 'mileage': 0.0}))
 
         for record in all_raw_records:
             try:
-                record_date = datetime.strptime(record.get('Дата и время записи', '').split(' ')[0], '%d.%m.%Y')
+                record_date = datetime.strptime(record.get('Дата и время записи').split(' ')[0], '%d.%m.%Y')
                 if record_date.month == current_month and record_date.year == current_year:
+                    phone = normalize_phone(record.get('Телефон машиниста'))
+                    if not phone: continue
+
+                    start_of_week = record_date - timedelta(days=record_date.weekday())
+                    end_of_week = start_of_week + timedelta(days=6)
+                    period_str = f"{start_of_week.strftime('%d.%m.%Y')} - {end_of_week.strftime('%d.%m.%Y')}"
+
+                    # Суммируем пробег
+                    periods_data[period_str][phone]['mileage'] += to_float(record.get('Пробег (км)', 0))
+
+                    # Добавляем уникальные дни для суточных
                     day_type, status = record.get('Тип дня'), record.get('Статус')
                     if day_type in ['work', 'repair', 'work_repair'] or status == 'ПО':
-                        phone = normalize_phone(record.get('Телефон машиниста'))
-                        if phone:
-                            monthly_trip_days[phone].add(record_date.date())
+                        periods_data[period_str][phone]['unique_days'].add(record_date.date())
             except (ValueError, TypeError):
                 continue
 
-        # --- 3. Группируем дни по недельным периодам ---
-        periods_data = defaultdict(lambda: defaultdict(int))
-        for phone, dates in monthly_trip_days.items():
-            for day_date in dates:
-                start_of_week = day_date - timedelta(days=day_date.weekday())
-                end_of_week = start_of_week + timedelta(days=6)
-                period_str = f"{start_of_week.strftime('%d.%m.%Y')} - {end_of_week.strftime('%d.%m.%Y')}"
-                periods_data[period_str][phone] += 1
-
-        # --- 4. ОБНОВЛЯЕМ или ДОБАВЛЯЕМ записи в отчет (НОВАЯ ЛОГИКА) ---
+        # --- 4. ОБНОВЛЯЕМ или ДОБАВЛЯЕМ записи в отчет ---
         worksheet_handbook = spreadsheet.worksheet("handbook")
         driver_mapping = {normalize_phone(row[0]): row[1] for row in worksheet_handbook.get("I2:J")}
 
-        # Создаем карту для быстрого поиска существующих записей: {(период, телефон): номер_строки}
-        report_rows_map = {}
-        for i, row in enumerate(all_report_data, start=1):
-            if len(row) > 1 and row[0] and row[1]:
-                report_rows_map[(row[0], normalize_phone(row[1]))] = i
-
+        report_rows_map = {(row[0], normalize_phone(row[1])): i for i, row in enumerate(all_report_data, start=1) if
+                           len(row) > 1 and row[0] and row[1]}
         batch_updates = []
         new_rows_to_append = []
 
         for period_str, phones_data in periods_data.items():
-            for phone, days_count in phones_data.items():
+            for phone, data in phones_data.items():
                 driver_fio = driver_mapping.get(phone, f"Телефон: +{phone}")
-                payment_sum = days_count * TRIP_PAYMENT_RATE
+                days_count = len(data.get('unique_days', set()))
+                mileage = data.get('mileage', 0)
+
+                # Считаем итоговую сумму (суточные + дорожные)
+                payment_sum = (days_count * TRIP_PAYMENT_RATE) + (mileage * KM_RATE)
+
+                if payment_sum == 0: continue  # Не создаем пустых записей
 
                 row_key = (period_str, phone)
 
-                if row_key in report_rows_map:
-                    # --- Логика ОБНОВЛЕНИЯ ---
+                if row_key in report_rows_map:  # ОБНОВЛЯЕМ
                     row_index = report_rows_map[row_key]
-                    # Получаем статус из ранее загруженных данных
                     current_status = all_report_data[row_index - 1][5] if len(
                         all_report_data[row_index - 1]) >= 6 else ""
-
-                    # Обновляем только если статус НЕ "Оплачен"
                     if current_status != 'Оплачен':
                         batch_updates.append({
                             'range': f'D{row_index}:E{row_index}',
                             'values': [[days_count, payment_sum]]
                         })
-                else:
-                    # --- Логика ДОБАВЛЕНИЯ ---
+                else:  # ДОБАВЛЯЕМ
                     new_rows_to_append.append(
                         [period_str, f"+{phone}", driver_fio, days_count, payment_sum, 'Не оплачен']
                     )
@@ -2168,12 +2162,11 @@ def update_trip_payment_report():
             worksheet_report.append_rows(new_rows_to_append, value_input_option='USER_ENTERED')
             logging.info(f"Добавлено {len(new_rows_to_append)} новых записей в отчет по командировочным.")
 
-        logging.info("Отчет по командировочным успешно обновлен.")
+        logging.info("Отчет по командировочным успешно обновлен (с учетом дорожных).")
         return True
     except Exception as e:
         logging.error(f"Критическая ошибка при обновлении отчета по командировочным: {e}", exc_info=True)
         return False
-
 
 def get_unpaid_trip_periods() -> list[dict]:
     """

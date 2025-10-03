@@ -12,10 +12,10 @@ from aiogram.enums import ParseMode
 from aiogram.client.session.aiohttp import AiohttpSession
 from config import BOT_TOKEN
 from db.database import init_db
-from handlers import common, driver, mechanic, manager, accountant, admin
+from handlers import common, driver, mechanic, manager, accountant, admin, broadcast
 from scheduler.tasks import scheduler, scheduled_job_wrapper, morning_summary_job_wrapper, daily_report_job_wrapper, \
     weekly_trip_report_job_wrapper, daily_reminder_job_wrapper, daily_salary_update_job_wrapper, \
-    daily_tech_timesheet_update_job_wrapper, driver_inactivity_check_job_wrapper
+    daily_tech_timesheet_update_job_wrapper, driver_inactivity_check_job_wrapper, trip_payment_report_job_wrapper
 
 
 async def main() -> None:
@@ -42,12 +42,12 @@ async def main() -> None:
 
     logging.info("Инициализация базы данных...")
     init_db()
-    proxy_url = "http://proxy.server:3128"
-    session = AiohttpSession(proxy=proxy_url)
+    #proxy_url = "http://proxy.server:3128"
+    #session = AiohttpSession(proxy=proxy_url)
     bot = Bot(
         token=BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-        session = session
+        #session = session
     )
     dp = Dispatcher()
 
@@ -57,12 +57,13 @@ async def main() -> None:
     dp.include_router(manager.router)
     dp.include_router(accountant.router)
     dp.include_router(admin.router)
+    dp.include_router(broadcast.router)
 
     # Добавляем задачу в планировщик, передавая в нее объект bot
     scheduler.add_job(
         scheduled_job_wrapper,
         trigger='cron',
-        hour=21,
+        hour=6,
         minute=23,
         kwargs={'bot': bot}
     )
@@ -76,28 +77,34 @@ async def main() -> None:
     scheduler.add_job(
         daily_report_job_wrapper,
         trigger='cron',
-        hour=17,
-        minute=2,
+        hour=6,
+        minute=35,
         kwargs={'bot': bot}  # <-- УБЕДИТЕСЬ, ЧТО ЭТА СТРОКА ДОБАВЛЕНА
     )
-    scheduler.add_job(
-        weekly_trip_report_job_wrapper,
-        trigger='cron', day_of_week='mon', hour=20, minute=39  # Каждый понедельник в 10:00
-    )
+    #scheduler.add_job(
+    #    weekly_trip_report_job_wrapper,
+    #    trigger='cron', day_of_week='mon', hour=20, minute=39  # Каждый понедельник в 10:00
+    #)
     scheduler.add_job(
         daily_reminder_job_wrapper,
-        trigger='cron', hour=20, minute=42, # Каждый день в 18:00 по МСК
+        trigger='cron', hour=16, minute=0, # Каждый день в 18:00 по МСК
         kwargs={'bot': bot}
     )
     scheduler.add_job(
         daily_salary_update_job_wrapper,
-        trigger='cron', hour=18, minute=48  # Каждый день в 7 утра
+        trigger='cron', hour=5, minute=40  # Каждый день в 7 утра
     )
     scheduler.add_job(daily_tech_timesheet_update_job_wrapper, trigger='cron', hour=22, minute=53)
     scheduler.add_job(
         driver_inactivity_check_job_wrapper,
-        trigger='cron', hour=23, minute=16,  # Понедельник и Четверг в 11:00
+        trigger='cron', hour=9, minute=16,  # Понедельник и Четверг в 11:00
         kwargs={'bot': bot}
+    )
+    scheduler.add_job(
+        trip_payment_report_job_wrapper,
+        trigger='cron',
+        hour=3,  # Каждый день в 5 утра по МСК
+        minute=0
     )
 
     scheduler.start()

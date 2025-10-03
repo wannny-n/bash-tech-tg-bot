@@ -135,3 +135,12 @@ def get_driver_availability_keyboard():
     builder.button(text="✅ Да, готов выйти", callback_data=DriverAvailabilityCallback(is_ready="yes"))
     builder.button(text="❌ Нет, пока не могу", callback_data=DriverAvailabilityCallback(is_ready="no"))
     return builder.as_markup()
+
+# Файл: /keyboards/inline.py
+# ... (код других клавиатур) ...
+
+def get_accept_policy_keyboard():
+    """Создает инлайн-кнопку для принятия политики."""
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Принимаю условия", callback_data="accept_policy")
+    return builder.as_markup()

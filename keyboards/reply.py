@@ -46,27 +46,34 @@ def get_mechanic_main_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+# Файл: /keyboards/reply.py
+
 def get_manager_main_keyboard() -> ReplyKeyboardMarkup:
-    add_contragent_button = KeyboardButton(text="➕ Добавить объект/технику")
-    manage_objects_button = KeyboardButton(text="🗂️ Управление объектами")
+    """Создает новую, мощную клавиатуру для Менеджера."""
+    new_contract_button = KeyboardButton(text="➕ Новый договор")
+    edit_contract_button = KeyboardButton(text="✏️ Изменить договор")
+    add_payment_button = KeyboardButton(text="💸 Провести оплату")
+    correct_hours_button = KeyboardButton(text="🔧 Скорректировать часы")  # <-- НОВАЯ
 
     return ReplyKeyboardMarkup(
         keyboard=[
-            [add_contragent_button],
-            [manage_objects_button],
-            [main_menu_button]  # <-- ДОБАВЛЯЕМ
+            [new_contract_button],
+            [edit_contract_button, add_payment_button],
+            [correct_hours_button],  # <-- НОВАЯ
+            [main_menu_button]
         ],
         resize_keyboard=True
     )
-
-
 def get_accountant_main_keyboard() -> ReplyKeyboardMarkup:
     add_payment_button = KeyboardButton(text="💸 Внести оплату")
+    pay_command=KeyboardButton(text="🧾 Закрыть командировочные")
 
     return ReplyKeyboardMarkup(
         keyboard=[
             [add_payment_button],
-            [main_menu_button]  # <-- ДОБАВЛЯЕМ
+            [pay_command],
+            [main_menu_button]
+            # <-- ДОБАВЛЯЕМ
         ],
         resize_keyboard=True
     )
@@ -76,13 +83,15 @@ def get_admin_main_keyboard() -> ReplyKeyboardMarkup:
     manage_users_button = KeyboardButton(text="👥 Управление пользователями")
     manage_handbook_button = KeyboardButton(text="🚛 Управление справочниками")
     god_mode_button = KeyboardButton(text="🕹️ Режим Админа")
+    broadcast = KeyboardButton(text="📢 Рассылка")
 
     return ReplyKeyboardMarkup(
         keyboard=[
             [manage_users_button],
             [manage_handbook_button],
             [god_mode_button],
-            [main_menu_button]  # <-- ДОБАВЛЯЕМ
+            [main_menu_button],
+            [broadcast]# <-- ДОБАВЛЯЕМ
         ],
         resize_keyboard=True
     )

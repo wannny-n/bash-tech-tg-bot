@@ -108,20 +108,25 @@ async def show_monthly_summary(chat_id: int, user_id: int, bot: Bot):
         return
 
     await bot.send_message(chat_id, "Минутку, готовлю сводку...")
+    # Эта функция теперь возвращает НОВЫЙ словарь с детализацией командировочных
     summary = sheets_api.get_driver_monthly_summary(user_phone)
     if summary is None:
         await bot.send_message(chat_id, "❗️ Произошла ошибка при получении данных.")
         return
 
+    # <<< НОВЫЙ ФОРМАТ ВЫВОДА >>>
     summary_text = (
-        f"<b>Ваш итог за текущий месяц:</b>\n\n"
-        f"  - Отработано: <b>{summary['worked_hours']}</b> часов\n"
-        f"  - Заработано (предварительно): <b>{summary['earned_rub']:,}</b> рублей\n"
-        f"  - Командировочных дней: <b>{summary['trip_days']}</b>\n"
-        f"  - К выплате за командировочные: <b>{summary['trip_payment']:,}</b> рублей"
+        f"<b>📊 Ваш итог за текущий месяц:</b>\n\n"
+        f"<b><u>Зарплата (предварительно):</u></b>\n"
+        f"  - Отработано часов: <b>{summary.get('worked_hours', 0)}</b>\n"
+        f"  - Начислено: <b>{summary.get('earned_rub', 0):,}</b> руб.\n\n"
+        f"<b><u>Командировочные:</u></b>\n"
+        f"  - Всего начислено: <b>{summary.get('trip_total_accrued', 0):,}</b> руб.\n"
+        f"  - Выплачено: <b>{summary.get('trip_total_paid', 0):,}</b> руб.\n"
+        f"  - <b>Остаток к выплате: {summary.get('trip_balance', 0):,} руб.</b>"
     ).replace(',', ' ')
-    await bot.send_message(chat_id, summary_text)
 
+    await bot.send_message(chat_id, summary_text)
 
 # === БЛОК 2: ДИАЛОГ СДАЧИ ЕЖЕДНЕВНОГО ОТЧЕТА (FSM) ===
 
@@ -367,8 +372,10 @@ async def handle_waybill_photo2(message: Message, state: FSMContext, bot: Bot):
         image_processor.create_pdf_from_images([processed_path1, processed_path2], pdf_path)
 
         admin_ids = get_user_ids_by_role('Админ')
-        if not admin_ids:
-            logging.error("Не найдено админов для отправки путевого листа на проверку.")
+        accountant_ids = get_user_ids_by_role('Бухгалтер')
+        goals = admin_ids + accountant_ids
+        if not goals:
+            logging.error("Не найдено бухгалтеров для отправки путевого листа на проверку.")
             await message.answer("Отчет создан, но не найдены администраторы для проверки.")
             return
 
@@ -380,13 +387,13 @@ async def handle_waybill_photo2(message: Message, state: FSMContext, bot: Bot):
                              f"<b>Телефон:</b> <code>{user_phone}</code>")
 
         sent_to_admins = 0
-        for admin_id in admin_ids:
+        for ids in goals:
             try:
-                await bot.send_document(chat_id=admin_id, document=FSInputFile(pdf_path, filename=pdf_filename),
+                await bot.send_document(chat_id=ids, document=FSInputFile(pdf_path, filename=pdf_filename),
                                         caption=caption_for_admin, reply_markup=builder.as_markup())
                 sent_to_admins += 1
             except Exception as e:
-                logging.warning(f"Не удалось отправить путевой лист админу {admin_id}: {e}")
+                logging.warning(f"Не удалось отправить путевой лист {ids}: {e}")
 
         if sent_to_admins > 0:
             await message.answer("✅ Ваш путевой лист успешно сформирован и отправлен на проверку.")

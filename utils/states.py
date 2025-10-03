@@ -73,3 +73,57 @@ class AddDriverState(StatesGroup):
 class WaybillState(StatesGroup):
     waiting_for_photo1 = State()
     waiting_for_photo2 = State()
+
+
+class NewContractState(StatesGroup):
+    """Состояния для диалога добавления нового объекта/договора."""
+    entering_contragent = State()
+    entering_object = State()
+    entering_address = State()
+    choosing_vehicle = State()
+    entering_rate = State()
+    entering_relocation_cost = State()
+    entering_shift_type = State()
+    entering_start_date = State()
+    confirming = State()
+
+
+class EditContractState(StatesGroup):
+    """Состояния для диалога изменения существующего договора."""
+    choosing_contract = State()  # Шаг 1: Выбор контракта для редактирования
+    choosing_action = State()  # Шаг 2: Выбор действия (остановить, добавить, изменить)
+
+    # Состояния для под-диалогов
+    entering_stop_date = State()  # Для "Остановить технику"
+    choosing_vehicle_to_add = State()  # Для "Добавить технику" - Шаг 1
+    entering_rate_for_new_vehicle = State()  # Для "Добавить технику" - Шаг 2
+    entering_shift_type_for_edit = State()  # Для "Изменить сменность"
+    # <<< НАШИ НОВЫЕ СОСТОЯНИЯ >>>
+    choosing_vehicle_for_rate_change = State()
+    entering_new_rate = State()
+    entering_change_date = State()
+
+class BroadcastState(StatesGroup):
+    entering_message = State()
+    choosing_target = State()
+    confirming = State()
+
+# Файл: utils/states.py
+
+# ... (другие стейты) ...
+
+class CloseTripPaymentState(StatesGroup):
+    choosing_period = State()
+    choosing_driver = State()
+    confirming_payment = State()
+
+
+class CorrectHoursState(StatesGroup):
+    """Состояния для диалога корректировки часов машиниста."""
+    entering_vehicle_and_date = State()  # Просим "Госномер ДД.ММ"
+    showing_current_hours = State()  # Показываем текущие и просим подтвердить
+    entering_correct_work_hours = State()
+    entering_correct_repair_hours = State()
+    confirming_correction = State()
+
+# === КОНЕЦ ВСТАВКИ ===

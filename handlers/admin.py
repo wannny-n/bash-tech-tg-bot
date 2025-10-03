@@ -18,8 +18,16 @@ from keyboards.reply import get_contact_keyboard
 # Импортируем стартовые функции из других хендлеров для "Режима Админа"
 from .driver import start_report as proxy_start_driver_report
 from .mechanic import start_mark_to as proxy_start_mechanic_to
-from .manager import start_add_contragent as proxy_start_manager_add
-from .accountant import start_add_payment as proxy_start_accountant_payment
+from .manager import (
+    start_new_contract as proxy_start_manager_add,
+    start_manage_objects as proxy_start_manager_manage,
+    start_correct_hours as proxy_start_manager_correct,
+    start_edit_contract as proxy_start_manager_edit
+)
+from .accountant import (
+    start_add_payment as proxy_start_accountant_payment,
+    start_close_trip_payment as proxy_start_accountant_close_trip # <-- НОВАЯ СТРОКА
+)
 from .driver import WaybillDecision
 
 # --- Вспомогательные функции для работы с roles.json ---
@@ -360,8 +368,17 @@ async def admin_god_mode_start(message: Message):
     builder = InlineKeyboardBuilder()
     builder.button(text="📝 Сдать отчет (Машинист)", callback_data="proxy:driver_report")
     builder.button(text="✅ Отметить ТО (Механик)", callback_data="proxy:mechanic_to")
-    builder.button(text="➕ Добавить объект (Менеджер)", callback_data="proxy:manager_add")
+
+    # Функции менеджера
+    builder.button(text="➕ Новый договор (Менеджер)", callback_data="proxy:manager_add")
+    builder.button(text="🗂️ Управление объектами (Менеджер)", callback_data="proxy:manager_manage")
+    builder.button(text="🔧 Скорректировать часы (Менеджер)", callback_data="proxy:manager_correct")
+    builder.button(text="✏️ Изменить договор (Менеджер)", callback_data="proxy:manager_edit")
+
+
     builder.button(text="💸 Внести оплату (Бухгалтер)", callback_data="proxy:accountant_pay")
+    builder.button(text="🧾 Закрыть командировочные (Бухгалтер)", callback_data="proxy:accountant_close_trip")
+
     builder.adjust(1)
 
     await message.answer(
@@ -440,3 +457,33 @@ async def reject_waybill(query: CallbackQuery, callback_data: WaybillDecision, b
         logging.warning(f"Не удалось отправить уведомление об отклонении путевого листа машинисту {driver_id}: {e}")
 
     await query.answer("Статус обновлен: ОТКЛОНЕНО. Уведомление отправлено машинисту.")
+
+@router.callback_query(F.data == "proxy:manager_add")
+async def proxy_manager_add(query: CallbackQuery, state: FSMContext):
+    await query.message.answer("Вы перешли в режим Менеджера для добавления нового договора.")
+    await query.answer()
+    await proxy_start_manager_add(query.message, state)
+
+@router.callback_query(F.data == "proxy:manager_manage")
+async def proxy_manager_manage(query: CallbackQuery, state: FSMContext):
+    await query.message.answer("Вы перешли в режим Менеджера для управления объектами.")
+    await query.answer()
+    await proxy_start_manager_manage(query.message, state)
+
+@router.callback_query(F.data == "proxy:manager_correct")
+async def proxy_manager_correct(query: CallbackQuery, state: FSMContext):
+    await query.message.answer("Вы перешли в режим Менеджера для корректировки часов.")
+    await query.answer()
+    await proxy_start_manager_correct(query.message, state)
+
+@router.callback_query(F.data == "proxy:manager_edit")
+async def proxy_manager_edit(query: CallbackQuery, state: FSMContext):
+    await query.message.answer("Вы перешли в режим Менеджера для изменения договора.")
+    await query.answer()
+    await proxy_start_manager_edit(query.message, state)
+
+@router.callback_query(F.data == "proxy:accountant_close_trip")
+async def proxy_accountant_close_trip(query: CallbackQuery, state: FSMContext):
+    await query.message.answer("Вы перешли в режим Бухгалтера для закрытия командировочных.")
+    await query.answer()
+    await proxy_start_accountant_close_trip(query.message, state)

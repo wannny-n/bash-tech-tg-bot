@@ -13,6 +13,7 @@ import gspread.utils
 # --- Константы ---
 CREDENTIALS_FILE = 'credentials.json'
 SPREADSHEET_NAME = 'Учет Спецтехники'
+TRIP_PAYMENT_RATE = 850  # Новая ставка командировочных
 
 # --- Глобальная переменная для хранения подключения ---
 sh = None
@@ -62,129 +63,180 @@ def normalize_phone(phone: str) -> str:
 
 # Файл: /google_sheets/sheets_api.py
 
+# Файл: /google_sheets/sheets_api.py
+
 def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: datetime | None = None,
                      shift: str | None = None):
     """
-    Добавляет строку с данными в raw_data, НЕ затрагивая столбцы с формулами.
-    Числа передаются как числа, чтобы Google Sheets сам их отформатировал.
+    Добавляет строку в raw_data, САМОСТОЯТЕЛЬНО рассчитывая
+    имя контрагента и сумму реализации.
     """
     spreadsheet = get_spreadsheet()
     if not spreadsheet:
         logging.warning("Не могу добавить запись, нет подключения.")
         return False
     try:
-        worksheet = spreadsheet.worksheet("raw_data")
+        # --- 1. Сбор всех необходимых данных ---
+        worksheet_raw = spreadsheet.worksheet("raw_data")
+        worksheet_contragents = spreadsheet.worksheet("contragents_details")
+        all_contracts = worksheet_contragents.get_all_records()
+
         if report_date_obj is None:
             report_date_obj = datetime.now()
+
         shift_hour = 10 if shift == 'day' else 20
         final_datetime = report_date_obj.replace(hour=shift_hour, minute=0, second=0, microsecond=0)
         report_timestamp_str = final_datetime.strftime('%d.%m.%Y %H:%M:%S')
 
-        # === ГЛАВНОЕ ИСПРАВЛЕНИЕ: Готовим данные ПРАВИЛЬНО ===
-        # Числа должны передаваться как числа (float), а не строки с запятыми
-        data_to_insert = [
+        gos_nomer = report_data.get('gos_nomer')
+        work_hours = to_float(report_data.get('work_hours', 0))
+
+        # --- 2. Логика расчета "на лету" ---
+        contragent_name = "Нет контрагента"
+        realization_sum = 0
+
+        if gos_nomer:
+            # Ищем контракт для этого госномера
+            for contract in all_contracts:
+                if contract.get('Госномер') == gos_nomer:
+                    # Нашли! Теперь проверяем, активен ли он.
+                    is_active = False
+                    try:
+                        start_date = datetime.strptime(contract.get('Дата начала'), '%d.%m.%Y')
+                        end_date_str = contract.get('Дата завершения')
+                        end_date = datetime.strptime(end_date_str, '%d.%m.%Y') if end_date_str else datetime.max
+
+                        # Если отчетная дата попадает в период действия контракта
+                        if start_date <= report_date_obj < end_date and contract.get('Статус') == 'В работе':
+                            is_active = True
+                    except (ValueError, TypeError):
+                        is_active = False  # Если даты кривые, считаем неактивным
+
+                    if is_active:
+                        contragent_name = contract.get('Контрагент')
+                        rate = to_float(contract.get('Ставка часа'))
+                        realization_sum = work_hours * rate
+                        break  # Нашли первый активный контракт, выходим
+
+        # --- 3. Формируем и записываем полную строку ---
+        row_to_insert = [
             report_timestamp_str,
             user_phone,
             report_data.get('day_type', ''),
-            report_data.get('gos_nomer', ''),
+            gos_nomer,
             to_float(report_data.get('repair_hours', 0)),
-            to_float(report_data.get('work_hours', 0)),
+            work_hours,
             to_float(report_data.get('fuel', 0)),
-            report_data.get('status', '')
+            report_data.get('status', ''),
+            contragent_name,  # <-- Рассчитанное значение
+            realization_sum,  # <-- Рассчитанное значение
+            report_data.get('condition_rating', '')
         ]
 
-        # Оценка состояния (столбец K)
-        condition_rating = report_data.get('condition_rating', '')
+        worksheet_raw.append_row(row_to_insert, value_input_option='USER_ENTERED')
 
-        # === ИСПРАВЛЕНИЕ №2: Оставляем ТОЛЬКО ОДИН метод записи ===
-
-        # 1. Находим номер следующей пустой строки
-        # get_all_values() - самый надежный способ
-        all_values = worksheet.get_all_values()
-        next_row_num = len(all_values) + 1
-
-        # 2. Готовим пакетное обновление только для нужных столбцов
-        batch_updates = [
-            # Записываем данные в столбцы A-H
-            {'range': f'A{next_row_num}:H{next_row_num}', 'values': [data_to_insert]},
-            # Записываем оценку в столбец K
-            {'range': f'K{next_row_num}', 'values': [[condition_rating]]}
-        ]
-
-        # 3. Выполняем запись ОДИН РАЗ
-        worksheet.batch_update(batch_updates, value_input_option='USER_ENTERED')
-
-        logging.info(f"Данные для {user_phone} успешно записаны в строку {next_row_num} листа 'raw_data'.")
+        logging.info(f"Данные для {user_phone} успешно рассчитаны и записаны в raw_data.")
         return True
 
     except Exception as e:
         logging.error(f"Произошла ошибка при записи в лист 'raw_data': {e}", exc_info=True)
         return False
 
+
+# Файл: /google_sheets/sheets_api.py
+
+# Файл: /google_sheets/sheets_api.py
+
+# Файл: /google_sheets/sheets_api.py
+
 def get_driver_monthly_summary(user_phone: str) -> dict | None:
-    """Считает итоговую сводку для машиниста, используя ставку типа техники."""
+    """
+    Считает итоговую сводку для машиниста. Зарплату и НАЧИСЛЕНИЕ командировочных
+    считает из raw_data, а ВЫПЛАТЫ по командировочным берет из 'commandirovochnye'.
+    (Версия с исправленной логикой подсчета выплат на стыке месяцев).
+    """
     spreadsheet = get_spreadsheet()
     if not spreadsheet: return None
     try:
-        # Сбор данных по машинисту из raw_data
+        # --- Блок 1: Расчет ЗП и начисление командировочных (без изменений) ---
         worksheet_raw = spreadsheet.worksheet("raw_data")
         all_raw_records = worksheet_raw.get_all_records()
         current_month, current_year = datetime.now().month, datetime.now().year
-
-        driver_records = []
         phone_to_find_normalized = normalize_phone(user_phone)
+
+        driver_records_current_month = []
         for record in all_raw_records:
             try:
                 record_date = datetime.strptime(record['Дата и время записи'].split(' ')[0], '%d.%m.%Y')
                 phone_from_sheet_normalized = normalize_phone(record.get('Телефон машиниста', ''))
-                if phone_from_sheet_normalized == phone_to_find_normalized and record_date.month == current_month and record_date.year == current_year:
-                    driver_records.append(record)
+                if (phone_from_sheet_normalized == phone_to_find_normalized and
+                        record_date.month == current_month and record_date.year == current_year):
+                    driver_records_current_month.append(record)
             except (ValueError, TypeError):
                 continue
 
-        if not driver_records:
-            return {"worked_hours": 0, "earned_rub": 0, "trip_days": 0, "trip_payment": 0}
-
-        # Получение справочных данных из handbook
+        # Расчет ЗП
         worksheet_handbook = spreadsheet.worksheet("handbook")
         rates_data = {row[0]: to_float(row[2]) for row in worksheet_handbook.get("A2:C") if len(row) > 2 and row[0]}
         vehicle_types_map = {row[0]: row[2] for row in worksheet_handbook.get("E2:G") if len(row) > 2 and row[0]}
-
-        # Расчеты
         total_work_hours, earned_rub = 0, 0
-        trip_dates = set()
         REPAIR_RATE = 250
-        for record in driver_records:
+        for record in driver_records_current_month:
             work_hours = to_float(record.get('Часы работы', 0))
             repair_hours = to_float(record.get('Часы ремонта', 0))
             total_work_hours += work_hours + repair_hours
-
             earned_rub += repair_hours * REPAIR_RATE
-
             gos_nomer = record.get('Госномер')
             if gos_nomer and work_hours > 0:
                 vehicle_type = vehicle_types_map.get(gos_nomer)
                 if vehicle_type:
                     base_rate = rates_data.get(vehicle_type, 0)
                     earned_rub += work_hours * base_rate
-                else:
-                    logging.warning(f"Для госномера {gos_nomer} не найден тип техники, рабочие часы не оплачены.")
 
-            day_type, status = record.get('Тип дня', ''), record.get('Статус', '')
-            if day_type in ['work', 'repair', 'work_repair'] or status == 'ПО':
-                trip_dates.add(record['Дата и время записи'].split(' ')[0])
+        # Начисление командировочных
+        trip_days = {rec['Дата и время записи'].split(' ')[0] for rec in driver_records_current_month if
+                     rec.get('Тип дня') in ['work', 'work_repair', 'repair'] or rec.get('Статус') == 'ПО'}
+        total_accrued_trip = len(trip_days) * TRIP_PAYMENT_RATE
 
-        trip_days = len(trip_dates)
+        # --- Блок 2: Расчет ВЫПЛАТ по командировочным (ИСПРАВЛЕННАЯ ЛОГИКА) ---
+        worksheet_trips = spreadsheet.worksheet("commandirovochnye")
+        all_trip_records = worksheet_trips.get_all_records()
+
+        total_paid_trip = 0
+        for record in all_trip_records:
+            try:
+                phone_from_sheet = normalize_phone(record.get('Телефон машиниста'))
+
+                # <<< ИЗМЕНЕНИЕ: Берем дату ОКОНЧАНИЯ периода >>>
+                period_str = record.get('Период отчета')
+                if not period_str or ' - ' not in period_str:
+                    continue
+                period_end_date = datetime.strptime(period_str.split(' - ')[1], '%d.%m.%Y')
+
+                # <<< ИЗМЕНЕНИЕ: Сравниваем с текущим месяцем по ДАТЕ ОКОНЧАНИЯ >>>
+                if (phone_from_sheet == phone_to_find_normalized and
+                        period_end_date.month == current_month and
+                        period_end_date.year == current_year and
+                        record.get('Статус') == 'Оплачен'):
+                    payment_sum = to_float(record.get('Сумма к выплате (руб)'))
+                    total_paid_trip += payment_sum
+            except (ValueError, TypeError, AttributeError, IndexError):
+                # IndexError на случай, если в 'Период отчета' нет ' - '
+                continue
+
+        balance_trip = total_accrued_trip - total_paid_trip
+
         return {
-            "worked_hours": round(total_work_hours, 2), "earned_rub": int(earned_rub),
-            "trip_days": trip_days, "trip_payment": trip_days * 700
+            "worked_hours": round(total_work_hours, 2),
+            "earned_rub": int(earned_rub),
+            "trip_total_accrued": int(total_accrued_trip),
+            "trip_total_paid": int(total_paid_trip),
+            "trip_balance": int(balance_trip)
         }
     except Exception as e:
         logging.error(f"Критическая ошибка при получении сводки для {user_phone}: {e}", exc_info=True)
         return None
 
-
-# Файл: /google_sheets/sheets_api.py (ЧАСТЬ 2 из 3)
 
 # === БЛОК 3: Функции для Механика и Админа (Управление техникой) ===
 def get_vehicles_for_to() -> list[dict]:
@@ -447,28 +499,65 @@ def get_driver_info_by_phone(phone: str) -> dict | None:
 
 # === БЛОК 5: Функции для Менеджера/Бухгалтера ===
 
+# Файл: /google_sheets/sheets_api.py
+
 def add_contragent_object(data: dict) -> str:
-    """Добавляет новую запись о контрагенте/объекте в лист 'contragents_details'."""
+    """
+    Добавляет новую запись о контрагенте/объекте/машине в 'contragents_details'.
+    Если объект уже существует, копирует из него адрес.
+    """
     spreadsheet = get_spreadsheet()
     if not spreadsheet: return "error"
     try:
         worksheet = spreadsheet.worksheet("contragents_details")
         all_records = worksheet.get_all_records()
+
+        # Проверяем на дубликат "машина + объект"
         for record in all_records:
-            if record.get('Госномер техники') == data.get('gos_nomer') and \
-               record.get('Объект / Договор') == data.get('object_name'):
-                logging.warning(f"Попытка дублирования записи: {data.get('gos_nomer')} уже привязан к объекту {data.get('object_name')}")
+            if record.get('Госномер') == data.get('gos_nomer') and \
+               record.get('Объект') == data.get('object_name') and \
+               record.get('Статус') == 'В работе':
+                logging.warning(
+                    f"Попытка дублирования: {data.get('gos_nomer')} уже на объекте {data.get('object_name')}")
                 return "duplicate"
+
+        # Ищем существующую запись для этого объекта, чтобы скопировать адрес
+        address_to_use = data.get('address') # По умолчанию используем адрес из FSM (для новых договоров)
+        for record in all_records:
+            if record.get('Контрагент') == data.get('contragent_name') and \
+               record.get('Объект') == data.get('object_name'):
+                # Нашли! Берем адрес из этой записи.
+                address_from_sheet = record.get('Адрес')
+                if address_from_sheet:
+                    address_to_use = address_from_sheet
+                    logging.info(f"Найден существующий объект. Адрес '{address_to_use}' будет скопирован.")
+                    break # Нам достаточно первой найденной записи
+
+        # Генерируем новый ID
+        new_id = f"OBJ-{len(all_records) + 2:03d}"
+
+        # Собираем строку для записи
         row_to_insert = [
-            data.get('gos_nomer'), data.get('contragent_name'), to_float(data.get('rate')),
-            data.get('object_name'), "В работе", data.get('start_date'), ""
+            new_id,
+            data.get('contragent_name'),
+            data.get('object_name'),
+            data.get('gos_nomer'),
+            to_float(data.get('rate')),
+            to_float(data.get('relocation_cost')),
+            address_to_use, # <-- Используем найденный или исходный адрес
+            data.get('shift_type'),
+            data.get('start_date'),
+            "",  # Дата завершения (пусто)
+            "В работе"  # Статус
         ]
-        worksheet.append_row(row_to_insert)
+        worksheet.append_row(row_to_insert, value_input_option='USER_ENTERED')
         logging.info(f"Добавлена новая запись в contragents_details: {row_to_insert}")
         return "success"
+
     except Exception as e:
         logging.error(f"Ошибка при добавлении контрагента: {e}", exc_info=True)
         return "error"
+
 
 def get_active_objects() -> list[dict]:
     """Возвращает список всех объектов со статусом 'В работе'."""
@@ -1547,3 +1636,607 @@ def update_driver_availability(phone: str, is_ready: bool):
 
     except Exception as e:
         logging.error(f"Ошибка при обновлении доступности машиниста {phone}: {e}")
+
+
+# Файл: /google_sheets/sheets_api.py
+import gspread
+
+
+def find_raw_data_entry(gos_nomer: str, report_date: datetime) -> dict | None:
+    """Находит одну или несколько записей в raw_data по госномеру и дате."""
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return None
+    try:
+        worksheet = spreadsheet.worksheet("raw_data")
+        all_records = worksheet.get_all_records()
+
+        found_entries = []
+        report_date_str = report_date.strftime('%d.%m.%Y')
+
+        for i, record in enumerate(all_records, start=2):  # start=2, чтобы знать номер строки
+            record_date_from_sheet = record.get('Дата и время записи', '').split(' ')[0]
+            if record.get('Госномер') == gos_nomer and record_date_from_sheet == report_date_str:
+                record['row_num'] = i  # Добавляем номер строки, он нам понадобится
+                found_entries.append(record)
+
+        return found_entries if found_entries else None
+    except Exception as e:
+        logging.error(f"Ошибка при поиске записи {gos_nomer} за {report_date.strftime('%d.%m.%Y')}: {e}")
+        return None
+
+
+def correct_hours_in_raw_data(row_num: int, work_hours: float, repair_hours: float) -> bool:
+    """Перезаписывает часы работы и ремонта в конкретной строке raw_data."""
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return False
+    try:
+        worksheet = spreadsheet.worksheet("raw_data")
+        # E: Часы ремонта (индекс 5), F: Часы работы (индекс 6)
+        # Используем batch_update для обновления двух ячеек одним запросом
+        worksheet.batch_update([
+            {'range': f'E{row_num}', 'values': [[repair_hours]]},  # <-- Просто передаем число
+            {'range': f'F{row_num}', 'values': [[work_hours]]}  # <-- И здесь тоже
+        ], value_input_option='USER_ENTERED')
+
+        logging.info(
+            f"В строке {row_num} листа raw_data часы скорректированы на: {work_hours} (раб), {repair_hours} (рем).")
+        return True
+    except Exception as e:
+        logging.error(f"Ошибка при корректировке часов в строке {row_num}: {e}")
+        return False
+
+
+def get_active_contracts_for_editing() -> list[dict]:
+    """
+    Возвращает сгруппированный список активных объектов для выбора.
+    Структура handbook: A:ID, B:Контрагент, C:Объект, D:Госномер ... K:Статус
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return []
+    try:
+        worksheet = spreadsheet.worksheet("contragents_details")
+        all_records = worksheet.get_all_records()
+
+        contracts = defaultdict(list)
+
+        # Нам нужен номер строки, поэтому лучше использовать get_all_values
+        all_values = worksheet.get_all_values()
+        headers = all_values[0] if all_values else []
+        # Находим индексы нужных столбцов
+        try:
+            contr_idx = headers.index('Контрагент')
+            obj_idx = headers.index('Объект')
+            gn_idx = headers.index('Госномер')
+            status_idx = headers.index('Статус')
+        except ValueError:
+            logging.error("В 'contragents_details' отсутствуют необходимые заголовки.")
+            return []
+
+        for i, row in enumerate(all_values[1:], start=2):
+            if len(row) > status_idx and row[status_idx] == "В работе":
+                contragent = row[contr_idx]
+                obj = row[obj_idx]
+                gos_nomer = row[gn_idx]
+                contracts[(contragent, obj)].append({'gos_nomer': gos_nomer, 'row_num': i})
+
+        result = [{'contragent': c, 'object': o, 'vehicles': v} for (c, o), v in contracts.items()]
+        return result
+    except Exception as e:
+        logging.error(f"Ошибка при получении списка активных контрактов: {e}", exc_info=True)
+        return []
+
+
+def stop_vehicle_on_object(row_num: int, stop_date: datetime) -> bool:
+    """Останавливает работу техники: меняет статус и ставит дату завершения."""
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return False
+    try:
+        worksheet = spreadsheet.worksheet("contragents_details")
+        # J: Дата завершения (10), K: Статус (11)
+        worksheet.batch_update([
+            {'range': f'J{row_num}', 'values': [[stop_date.strftime('%d.%m.%Y')]]},
+            {'range': f'K{row_num}', 'values': [['Завершен']]}
+        ])
+        logging.info(f"Техника в строке {row_num} остановлена с {stop_date.strftime('%d.%m.%Y')}.")
+        return True
+    except Exception as e:
+        logging.error(f"Ошибка при остановке техники в строке {row_num}: {e}", exc_info=True)
+        return False
+
+
+def update_shift_type(row_nums: list[int], new_shift_type: int) -> bool:
+    """Изменяет сменность для всех машин на одном объекте."""
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return False
+    try:
+        worksheet = spreadsheet.worksheet("contragents_details")
+        batch_updates = []
+        for row_num in row_nums:
+            # H: Сменность (8-й столбец)
+            batch_updates.append({'range': f'H{row_num}', 'values': [[new_shift_type]]})
+        if batch_updates:
+            worksheet.batch_update(batch_updates)
+            logging.info(f"Сменность для строк {row_nums} обновлена на {new_shift_type}.")
+        return True
+    except Exception as e:
+        logging.error(f"Ошибка при изменении сменности для строк {row_nums}: {e}", exc_info=True)
+        return False
+
+
+# Файл: /google_sheets/sheets_api.py
+
+def generate_line_report(month: int, year: int):
+    """
+    Ежедневно генерирует отчет "Машинисты на линии" за текущий месяц.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet:
+        logging.error("Отчет 'На линии': нет подключения к Sheets.")
+        return "error"
+
+    report_sheet_name = f"Line Report ({month:02d}.{year})"
+    logging.info(f"--- Запуск генерации отчета 'Машинисты на линии': {report_sheet_name} ---")
+    try:
+        # --- 1. Подготовка листа ---
+        try:
+            worksheet = spreadsheet.worksheet(report_sheet_name)
+            worksheet.clear()
+        except gspread.exceptions.WorksheetNotFound:
+            worksheet = spreadsheet.add_worksheet(title=report_sheet_name, rows="50", cols="5")
+
+        # --- 2. Сбор и подготовка данных ---
+        worksheet_contragents = spreadsheet.worksheet("contragents_details")
+        worksheet_raw = spreadsheet.worksheet("raw_data")
+
+        all_contracts = worksheet_contragents.get_all_records()
+        all_raw_data = worksheet_raw.get_all_records()
+
+        # --- 3. Генерация отчета ---
+        headers = [["дата", "кол-во на линии:", "кол-во людей, которых не хватает:"]]
+        worksheet.update('A1', headers)
+
+        days_in_month = (datetime(year, month + 1, 1) - timedelta(days=1)).day if month != 12 else 31
+
+        batch_updates = []
+
+        for day in range(1, days_in_month + 1):
+            current_date = datetime(year, month, day)
+
+            # --- а) Считаем ПЛАН (сколько машин должно быть на линии) ---
+            planned_shifts = 0
+            for contract in all_contracts:
+                try:
+                    start_date = datetime.strptime(contract.get('Дата начала'), '%d.%m.%Y')
+                    end_date_str = contract.get('Дата завершения')
+                    end_date = datetime.strptime(end_date_str, '%d.%m.%Y') if end_date_str else datetime.max
+
+                    # Проверяем, что объект активен в этот день
+                    if start_date <= current_date < end_date and contract.get('Статус') == 'В работе':
+                        planned_shifts += int(contract.get('Сменность', 1))
+                except (ValueError, TypeError):
+                    continue
+
+            # --- б) Считаем ФАКТ (сколько машинистов было на объекте) ---
+            # Логика: отчет за 10-е число включает ночь с 9 на 10 и день 10-го.
+            # Значит, для даты 10.09 мы ищем отчеты за 10.09 (день) и за 09.09 (ночь).
+
+            date_str_day = current_date.strftime('%d.%m.%Y')
+            date_str_night = (current_date - timedelta(days=1)).strftime('%d.%m.%Y')
+
+            drivers_on_line = set()
+            for record in all_raw_data:
+                try:
+                    record_datetime = datetime.strptime(record.get('Дата и время записи'), '%d.%m.%Y %H:%M:%S')
+                    record_date_str = record_datetime.strftime('%d.%m.%Y')
+
+                    shift = 'day' if record_datetime.hour < 15 else 'night'
+
+                    # Статусы, которые считаются "на линии"
+                    on_line_statuses = ['work', 'work_repair', 'repair']
+                    if record.get('Статус') == 'ПО':  # Простой на объекте
+                        on_line_statuses.append('downtime')
+
+                    if record.get('Тип дня') in on_line_statuses:
+                        driver_phone = normalize_phone(record.get('Телефон машиниста'))
+                        # Если это дневная смена за текущий день
+                        if shift == 'day' and record_date_str == date_str_day:
+                            drivers_on_line.add(driver_phone)
+                        # Если это ночная смена за предыдущий день
+                        elif shift == 'night' and record_date_str == date_str_night:
+                            drivers_on_line.add(driver_phone)
+                except (ValueError, TypeError):
+                    continue
+
+            fact_on_line = len(drivers_on_line)
+            shortage = planned_shifts - fact_on_line if planned_shifts > fact_on_line else 0
+
+            # --- в) Готовим строку для записи ---
+            row_index = day + 1  # +1, т.к. шапка
+            date_as_text = f"'{current_date.strftime('%d.%m')}"
+            row_data = [
+                date_as_text,
+                fact_on_line if fact_on_line > 0 else "",
+                shortage if shortage > 0 else ""
+            ]
+            batch_updates.append({'range': f'A{row_index}:C{row_index}', 'values': [row_data]})
+
+        if batch_updates:
+            worksheet.batch_update(batch_updates, value_input_option='USER_ENTERED')
+
+        logging.info(f"Отчет 'Машинисты на линии' для {report_sheet_name} успешно сгенерирован.")
+        return "success"
+
+    except Exception as e:
+        logging.error(f"Ошибка при генерации отчета 'Машинисты на линии': {e}", exc_info=True)
+        return "error"
+
+
+# Файл: /google_sheets/sheets_api.py
+# Убедись, что в начале файла есть: from datetime import datetime, timedelta
+
+def change_contract_rate(row_num: int, new_rate: float, change_date: datetime) -> bool:
+    """
+    Изменяет ставку для техники. Закрывает старую запись и создает новую.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return False
+    try:
+        worksheet = spreadsheet.worksheet("contragents_details")
+
+        # --- 1. Получаем данные из старой строки ---
+        old_row_values = worksheet.row_values(row_num)
+
+        # Если строка пустая или короткая, выходим
+        if not old_row_values or len(old_row_values) < 11:
+            logging.error(f"Не удалось прочитать данные из строки {row_num} для изменения ставки.")
+            return False
+
+        # --- 2. Закрываем старую запись ---
+        # Дата завершения - это день до вступления в силу новой цены
+        end_date_for_old = change_date - timedelta(days=1)
+
+        # J: Дата завершения (10), K: Статус (11)
+        worksheet.batch_update([
+            {'range': f'J{row_num}', 'values': [[end_date_for_old.strftime('%d.%m.%Y')]]},
+            {'range': f'K{row_num}', 'values': [['Завершен (изм. цены)']]}
+        ])
+        logging.info(f"Запись в строке {row_num} закрыта для изменения ставки.")
+
+        # --- 3. Создаем новую запись на основе старой ---
+        # Генерируем новый ID
+        all_records = worksheet.get_all_records()
+        new_id = f"OBJ-{len(all_records) + 2:03d}"
+
+        # Собираем новую строку
+        new_row_to_insert = [
+            new_id,  # A: ID
+            old_row_values[1],  # B: Контрагент
+            old_row_values[2],  # C: Объект
+            old_row_values[3],  # D: Госномер
+            new_rate,  # E: Ставка часа (НОВАЯ)
+            old_row_values[5],  # F: Перебазировка
+            old_row_values[6],  # G: Адрес
+            old_row_values[7],  # H: Сменность
+            change_date.strftime('%d.%m.%Y'),  # I: Дата начала (НОВАЯ)
+            "",  # J: Дата завершения (пусто)
+            "В работе"  # K: Статус (новый)
+        ]
+
+        worksheet.append_row(new_row_to_insert, value_input_option='USER_ENTERED')
+        logging.info(f"Создана новая запись для {old_row_values[3]} с новой ставкой {new_rate}.")
+
+        return True
+
+    except Exception as e:
+        logging.error(f"Ошибка при изменении ставки для строки {row_num}: {e}", exc_info=True)
+        return False
+
+# Файл: /google_sheets/sheets_api.py
+
+# ... (весь твой существующий код) ...
+
+# === БЛОК 8: НОВЫЕ ФУНКЦИИ ДЛЯ ПЕРЕСЧЕТА РЕАЛИЗАЦИИ ===
+
+def _get_rate_for_date(gos_nomer: str, report_date: datetime, all_contracts: list[dict]) -> float:
+    """
+    Вспомогательная функция. Находит ставку для техники на конкретную дату.
+    Принимает на вход уже загруженный список всех контрактов для оптимизации.
+    """
+    for contract in all_contracts:
+        if contract.get('Госномер') == gos_nomer:
+            try:
+                start_date = datetime.strptime(contract.get('Дата начала'), '%d.%m.%Y')
+                end_date_str = contract.get('Дата завершения')
+                end_date = datetime.strptime(end_date_str, '%d.%m.%Y') if end_date_str else datetime.max
+                if start_date.date() <= report_date.date() <= end_date.date():
+                    return to_float(contract.get('Ставка часа'))
+            except (ValueError, TypeError):
+                continue
+    return 0.0
+
+
+def recalculate_realization_for_row(row_num: int):
+    """
+    НОВАЯ ФУНКЦИЯ: Пересчитывает сумму реализации для ОДНОЙ строки в raw_data.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return
+    try:
+        raw_data_sheet = spreadsheet.worksheet("raw_data")
+        contragents_sheet = spreadsheet.worksheet("contragents_details")
+
+        # Получаем все данные для пересчета
+        row_values = raw_data_sheet.row_values(row_num)
+        headers = raw_data_sheet.row_values(1)
+        record = dict(zip(headers, row_values))
+
+        gos_nomer = record.get('Госномер')
+        work_hours = to_float(record.get('Часы работы', 0))
+        report_date = datetime.strptime(record.get('Дата и время записи', '').split(' ')[0], '%d.%m.%Y')
+
+        # Находим правильную ставку и считаем
+        all_contracts = contragents_sheet.get_all_records()
+        rate = _get_rate_for_date(gos_nomer, report_date, all_contracts)
+        new_realization_sum = work_hours * rate
+
+        # Обновляем только одну ячейку
+        raw_data_sheet.update_cell(row_num, 10, new_realization_sum) # J - Сумма реализации
+        logging.info(f"Сумма реализации в строке {row_num} пересчитана: {new_realization_sum} руб.")
+    except Exception as e:
+        logging.error(f"Ошибка при пересчете реализации для строки {row_num}: {e}", exc_info=True)
+
+
+def get_contract_details_for_recalculation(row_num: int) -> dict | None:
+    """
+    НОВАЯ ФУНКЦИЯ: Получает госномер и дату начала из строки в contragents_details.
+    Нужна, чтобы запустить массовый пересчет.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return None
+    try:
+        worksheet = spreadsheet.worksheet("contragents_details")
+        row_values = worksheet.row_values(row_num)
+        if len(row_values) < 9: return None
+        return {
+            'gos_nomer': row_values[3], # D: Госномер
+            'start_date': datetime.strptime(row_values[8], '%d.%m.%Y') # I: Дата начала
+        }
+    except Exception:
+        return None
+
+
+def recalculate_realization_for_vehicle(gos_nomer: str, from_date: datetime):
+    """
+    НОВАЯ ФУНКЦИЯ: Массово пересчитывает сумму реализации для одной машины с определенной даты.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return
+    logging.info(f"Запуск массового пересчета реализации для {gos_nomer} с {from_date.strftime('%d.%m.%Y')}")
+    try:
+        raw_data_sheet = spreadsheet.worksheet("raw_data")
+        contragents_sheet = spreadsheet.worksheet("contragents_details")
+
+        all_raw_records = raw_data_sheet.get_all_records()
+        all_contracts = contragents_sheet.get_all_records()
+
+        batch_updates = []
+        for i, record in enumerate(all_raw_records, start=2):
+            if record.get('Госномер') == gos_nomer:
+                try:
+                    record_date = datetime.strptime(record.get('Дата и время записи', '').split(' ')[0], '%d.%m.%Y')
+                    if record_date.date() >= from_date.date():
+                        work_hours = to_float(record.get('Часы работы', 0))
+                        correct_rate = _get_rate_for_date(gos_nomer, record_date, all_contracts)
+                        new_realization = work_hours * correct_rate
+                        batch_updates.append({'range': f'J{i}', 'values': [[new_realization]]})
+                except (ValueError, TypeError):
+                    continue
+        if batch_updates:
+            raw_data_sheet.batch_update(batch_updates, value_input_option='USER_ENTERED')
+            logging.info(f"Пересчет реализации для {gos_nomer} завершен. Обновлено {len(batch_updates)} записей.")
+    except Exception as e:
+        logging.error(f"Ошибка при массовом пересчете реализации для {gos_nomer}: {e}", exc_info=True)
+
+
+# Файл: /google_sheets/sheets_api.py
+
+# ... (в конец файла) ...
+
+# Файл: /google_sheets/sheets_api.py
+
+# ... (в конец файла вместо старого БЛОКА 8) ...
+
+# === БЛОК 8: НОВАЯ ЛОГИКА УЧЕТА КОМАНДИРОВОЧНЫХ ===
+
+def update_trip_payment_report():
+    """
+    (ДЛЯ ПЛАНИРОВЩИКА) Ежедневно обновляет отчет по командировочным.
+    - Обновляет существующие неоплаченные записи за текущий месяц.
+    - Добавляет новые записи, если их нет.
+    - Архивирует (удаляет) старые оплаченные записи.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet:
+        logging.error("Отчет по командировочным: нет подключения.")
+        return False
+
+    logging.info("--- Запуск ежедневного обновления отчета по командировочным ---")
+    try:
+        worksheet_report = spreadsheet.worksheet("commandirovochnye")
+        all_report_data = worksheet_report.get_all_values()
+
+        # --- 1. Архивируем старые оплаченные записи (НОВАЯ ЛОГИКА) ---
+        # Удаляем, только если с ДАТЫ ОКОНЧАНИЯ периода прошло > 30 дней
+        today = datetime.now()
+        thirty_days_ago = today - timedelta(days=30)
+        rows_to_delete = []
+
+        # Начинаем с 1, так как all_report_data[0] - это шапка
+        for i, row in enumerate(all_report_data[1:], start=2):
+            # Проверяем, что строка полная и содержит статус
+            if len(row) >= 6 and row[5] == 'Оплачен':
+                try:
+                    # Берем дату ОКОНЧАНИЯ периода
+                    period_end_date_str = row[0].split(' - ')[1]
+                    period_end_date = datetime.strptime(period_end_date_str, '%d.%m.%Y')
+
+                    # Если дата окончания была больше месяца назад, помечаем на удаление
+                    if period_end_date < thirty_days_ago:
+                        rows_to_delete.append(i)
+                except (ValueError, TypeError, IndexError):
+                    continue
+
+        if rows_to_delete:
+            # Удаляем строки с конца, чтобы не сбить индексы
+            for row_index in sorted(rows_to_delete, reverse=True):
+                worksheet_report.delete_rows(row_index)
+            logging.info(f"Архивировано {len(rows_to_delete)} старых оплаченных записей.")
+            # Перечитываем данные после удаления
+            all_report_data = worksheet_report.get_all_values()
+
+        # --- 2. Собираем свежие данные из raw_data за ТЕКУЩИЙ МЕСЯЦ ---
+        worksheet_raw = spreadsheet.worksheet("raw_data")
+        all_raw_records = worksheet_raw.get_all_records()
+
+        monthly_trip_days = defaultdict(set)
+        current_month, current_year = today.month, today.year
+
+        for record in all_raw_records:
+            try:
+                record_date = datetime.strptime(record.get('Дата и время записи', '').split(' ')[0], '%d.%m.%Y')
+                if record_date.month == current_month and record_date.year == current_year:
+                    day_type, status = record.get('Тип дня'), record.get('Статус')
+                    if day_type in ['work', 'repair', 'work_repair'] or status == 'ПО':
+                        phone = normalize_phone(record.get('Телефон машиниста'))
+                        if phone:
+                            monthly_trip_days[phone].add(record_date.date())
+            except (ValueError, TypeError):
+                continue
+
+        # --- 3. Группируем дни по недельным периодам ---
+        periods_data = defaultdict(lambda: defaultdict(int))
+        for phone, dates in monthly_trip_days.items():
+            for day_date in dates:
+                start_of_week = day_date - timedelta(days=day_date.weekday())
+                end_of_week = start_of_week + timedelta(days=6)
+                period_str = f"{start_of_week.strftime('%d.%m.%Y')} - {end_of_week.strftime('%d.%m.%Y')}"
+                periods_data[period_str][phone] += 1
+
+        # --- 4. ОБНОВЛЯЕМ или ДОБАВЛЯЕМ записи в отчет (НОВАЯ ЛОГИКА) ---
+        worksheet_handbook = spreadsheet.worksheet("handbook")
+        driver_mapping = {normalize_phone(row[0]): row[1] for row in worksheet_handbook.get("I2:J")}
+
+        # Создаем карту для быстрого поиска существующих записей: {(период, телефон): номер_строки}
+        report_rows_map = {}
+        for i, row in enumerate(all_report_data, start=1):
+            if len(row) > 1 and row[0] and row[1]:
+                report_rows_map[(row[0], normalize_phone(row[1]))] = i
+
+        batch_updates = []
+        new_rows_to_append = []
+
+        for period_str, phones_data in periods_data.items():
+            for phone, days_count in phones_data.items():
+                driver_fio = driver_mapping.get(phone, f"Телефон: +{phone}")
+                payment_sum = days_count * TRIP_PAYMENT_RATE
+
+                row_key = (period_str, phone)
+
+                if row_key in report_rows_map:
+                    # --- Логика ОБНОВЛЕНИЯ ---
+                    row_index = report_rows_map[row_key]
+                    # Получаем статус из ранее загруженных данных
+                    current_status = all_report_data[row_index - 1][5] if len(
+                        all_report_data[row_index - 1]) >= 6 else ""
+
+                    # Обновляем только если статус НЕ "Оплачен"
+                    if current_status != 'Оплачен':
+                        batch_updates.append({
+                            'range': f'D{row_index}:E{row_index}',
+                            'values': [[days_count, payment_sum]]
+                        })
+                else:
+                    # --- Логика ДОБАВЛЕНИЯ ---
+                    new_rows_to_append.append(
+                        [period_str, f"+{phone}", driver_fio, days_count, payment_sum, 'Не оплачен']
+                    )
+
+        if batch_updates:
+            worksheet_report.batch_update(batch_updates, value_input_option='USER_ENTERED')
+            logging.info(f"Обновлено {len(batch_updates)} записей в отчете по командировочным.")
+        if new_rows_to_append:
+            worksheet_report.append_rows(new_rows_to_append, value_input_option='USER_ENTERED')
+            logging.info(f"Добавлено {len(new_rows_to_append)} новых записей в отчет по командировочным.")
+
+        logging.info("Отчет по командировочным успешно обновлен.")
+        return True
+    except Exception as e:
+        logging.error(f"Критическая ошибка при обновлении отчета по командировочным: {e}", exc_info=True)
+        return False
+
+
+def get_unpaid_trip_periods() -> list[dict]:
+    """
+    (ДЛЯ БУХГАЛТЕРА) Возвращает список уникальных неоплаченных периодов.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return []
+    try:
+        worksheet = spreadsheet.worksheet("commandirovochnye")
+        all_records = worksheet.get_all_records()
+        unpaid_periods = set()
+
+        for record in all_records:
+            if record.get('Статус') == 'Не оплачен':
+                unpaid_periods.add(record.get('Период отчета'))
+
+        # Сортируем периоды по дате начала для удобства
+        sorted_periods = sorted(
+            list(unpaid_periods),
+            key=lambda p: datetime.strptime(p.split(' - ')[0], '%d.%m.%Y')
+        )
+        return [{'period': p} for p in sorted_periods]
+    except Exception as e:
+        logging.error(f"Ошибка при получении неоплаченных периодов: {e}", exc_info=True)
+        return []
+
+
+def get_unpaid_drivers_for_period(period_str: str) -> list[dict]:
+    """
+    (ДЛЯ БУХГАЛТЕРА) Возвращает список неоплаченных машинистов за конкретный период.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return []
+    try:
+        worksheet = spreadsheet.worksheet("commandirovochnye")
+        all_values = worksheet.get_all_values()
+        drivers = []
+        for i, row in enumerate(all_values, start=1):
+            if len(row) >= 6 and row[0] == period_str and row[5] == 'Не оплачен':
+                drivers.append({
+                    'row_num': i,
+                    'fio': row[2],
+                    'days': row[3],
+                    'payment': row[4]
+                })
+        return drivers
+    except Exception as e:
+        logging.error(f"Ошибка при получении машинистов для периода '{period_str}': {e}", exc_info=True)
+        return []
+
+
+def mark_trip_payment_as_paid(row_num: int) -> bool:
+    """
+    (ДЛЯ БУХГАЛТЕРА) Устанавливает статус "Оплачен" для строки в отчете.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet: return False
+    try:
+        worksheet = spreadsheet.worksheet("commandirovochnye")
+        # F - 6-й столбец "Статус"
+        worksheet.update_cell(row_num, 6, "Оплачен")
+        logging.info(f"В отчете командировочных строка {row_num} отмечена как 'Оплачен'.")
+        return True
+    except Exception as e:
+        logging.error(f"Ошибка при установке статуса 'Оплачен' для строки {row_num}: {e}", exc_info=True)
+        return False

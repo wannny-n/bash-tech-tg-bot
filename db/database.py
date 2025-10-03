@@ -1,4 +1,8 @@
 import sqlite3
+import json
+
+# ... (твой код init_db, add_user, get_all_users и т.д.) ...
+
 
 # Путь к файлу базы данных
 DB_PATH = 'db/users.db'
@@ -101,3 +105,41 @@ def normalize_phone(phone: str) -> str:
     if len(clean_phone) == 10:
         return '7' + clean_phone
     return clean_phone
+
+
+
+def get_users_by_role(role_name: str) -> list:
+    """Возвращает всех пользователей с указанной ролью."""
+    conn = sqlite3.connect('users.db')
+    cursor = conn.cursor()
+
+    # Загружаем роли из JSON-файла
+    try:
+        with open('roles.json', 'r', encoding='utf-8') as f:
+            roles_data = json.load(f)
+    except FileNotFoundError:
+        roles_data = {}
+
+    # Находим все телефоны для нужной роли
+    target_phones = []
+    # Особый случай для Машинистов (у них нет записи в roles.json)
+    if role_name == "Машинист":
+        all_phones_with_roles = set(roles_data.keys())
+        cursor.execute("SELECT phone FROM users")
+        all_users_phones = {row[0] for row in cursor.fetchall()}
+        target_phones = list(all_users_phones - all_phones_with_roles)
+    else:
+        target_phones = [phone for phone, role in roles_data.items() if role == role_name]
+
+    if not target_phones:
+        conn.close()
+        return []
+
+    # Формируем запрос для получения ID пользователей по списку телефонов
+    placeholders = ', '.join(['?'] * len(target_phones))
+    query = f"SELECT id, phone, name, username FROM users WHERE phone IN ({placeholders})"
+    cursor.execute(query, target_phones)
+    users = cursor.fetchall()
+
+    conn.close()
+    return users

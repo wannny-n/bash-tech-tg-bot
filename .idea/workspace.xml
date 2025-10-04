@@ -5,10 +5,7 @@
   </component>
   <component name="ChangeListManager">
     <list default="true" id="7e9ddaa7-1382-4275-8eb8-985d7c8fabf4" name="Changes" comment="">
-      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/google_sheets/sheets_api.py" beforeDir="false" afterPath="$PROJECT_DIR$/google_sheets/sheets_api.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/handlers/driver.py" beforeDir="false" afterPath="$PROJECT_DIR$/handlers/driver.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/utils/states.py" beforeDir="false" afterPath="$PROJECT_DIR$/utils/states.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />

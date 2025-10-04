@@ -2056,17 +2056,20 @@ def recalculate_realization_for_vehicle(gos_nomer: str, from_date: datetime):
 
 # === БЛОК 8: НОВАЯ ЛОГИКА УЧЕТА КОМАНДИРОВОЧНЫХ ===
 
+# Файл: /google_sheets/sheets_api.py
+
 def update_trip_payment_report():
     """
     (ДЛЯ ПЛАНИРОВЩИКА) Ежедневно обновляет отчет по командировочным.
-    Считает командировочные = (суточные * дни) + (дорожные * пробег).
+    Заполняет основные столбцы (D, E) и добавляет детализацию
+    по суточным и дорожным в конец таблицы (столбцы G, H).
     """
     spreadsheet = get_spreadsheet()
     if not spreadsheet:
         logging.error("Отчет по командировочным: нет подключения.")
         return False
 
-    logging.info("--- Запуск ежедневного обновления отчета по командировочным (с дорожными) ---")
+    logging.info("--- Запуск ежедневного обновления отчета по командировочным (с доп. столбцами) ---")
     try:
         worksheet_report = spreadsheet.worksheet("commandirovochnye")
         all_report_data = worksheet_report.get_all_values()
@@ -2075,8 +2078,12 @@ def update_trip_payment_report():
         today = datetime.now()
         thirty_days_ago = today - timedelta(days=30)
         rows_to_delete = []
+
+        # Индекс столбца статуса F (индекс 5)
+        status_col_index = 5
+
         for i, row in enumerate(all_report_data[1:], start=2):
-            if len(row) >= 6 and row[5] == 'Оплачен':
+            if len(row) > status_col_index and row[status_col_index] == 'Оплачен':
                 try:
                     period_end_date_str = row[0].split(' - ')[1]
                     period_end_date = datetime.strptime(period_end_date_str, '%d.%m.%Y')
@@ -2109,10 +2116,8 @@ def update_trip_payment_report():
                     end_of_week = start_of_week + timedelta(days=6)
                     period_str = f"{start_of_week.strftime('%d.%m.%Y')} - {end_of_week.strftime('%d.%m.%Y')}"
 
-                    # Суммируем пробег
                     periods_data[period_str][phone]['mileage'] += to_float(record.get('Пробег (км)', 0))
 
-                    # Добавляем уникальные дни для суточных
                     day_type, status = record.get('Тип дня'), record.get('Статус')
                     if day_type in ['work', 'repair', 'work_repair'] or status == 'ПО':
                         periods_data[period_str][phone]['unique_days'].add(record_date.date())
@@ -2134,40 +2139,51 @@ def update_trip_payment_report():
                 days_count = len(data.get('unique_days', set()))
                 mileage = data.get('mileage', 0)
 
-                # Считаем итоговую сумму (суточные + дорожные)
-                payment_sum = (days_count * TRIP_PAYMENT_RATE) + (mileage * KM_RATE)
+                # Считаем суммы раздельно
+                base_payment = days_count * TRIP_PAYMENT_RATE
+                mileage_payment = mileage * KM_RATE
+                total_payment = base_payment + mileage_payment
 
-                if payment_sum == 0: continue  # Не создаем пустых записей
+                if total_payment == 0: continue
 
                 row_key = (period_str, phone)
 
                 if row_key in report_rows_map:  # ОБНОВЛЯЕМ
                     row_index = report_rows_map[row_key]
-                    current_status = all_report_data[row_index - 1][5] if len(
-                        all_report_data[row_index - 1]) >= 6 else ""
+                    current_status = all_report_data[row_index - 1][status_col_index] if len(
+                        all_report_data[row_index - 1]) > status_col_index else ""
                     if current_status != 'Оплачен':
+                        # Обновляем старые столбцы D и E
                         batch_updates.append({
                             'range': f'D{row_index}:E{row_index}',
-                            'values': [[days_count, payment_sum]]
+                            'values': [[days_count, total_payment]]
+                        })
+                        # И обновляем новые столбцы G и H
+                        batch_updates.append({
+                            'range': f'G{row_index}:H{row_index}',
+                            'values': [[base_payment, mileage_payment]]
                         })
                 else:  # ДОБАВЛЯЕМ
+                    # Создаем полную строку с пустым местом для столбца F (Статус)
+                    # A - Период, B - Телефон, C - ФИО, D - Дни, E - Итого, F - Статус, G - Суточные, H - Дорожные
                     new_rows_to_append.append(
-                        [period_str, f"+{phone}", driver_fio, days_count, payment_sum, 'Не оплачен']
+                        [period_str, f"+{phone}", driver_fio, days_count, total_payment, 'Не оплачен', base_payment,
+                         mileage_payment]
                     )
 
         if batch_updates:
             worksheet_report.batch_update(batch_updates, value_input_option='USER_ENTERED')
             logging.info(f"Обновлено {len(batch_updates)} записей в отчете по командировочным.")
         if new_rows_to_append:
+            # Используем append_rows, который сам найдет место для вставки
             worksheet_report.append_rows(new_rows_to_append, value_input_option='USER_ENTERED')
             logging.info(f"Добавлено {len(new_rows_to_append)} новых записей в отчет по командировочным.")
 
-        logging.info("Отчет по командировочным успешно обновлен (с учетом дорожных).")
+        logging.info("Отчет по командировочным успешно обновлен (с доп. столбцами).")
         return True
     except Exception as e:
         logging.error(f"Критическая ошибка при обновлении отчета по командировочным: {e}", exc_info=True)
         return False
-
 def get_unpaid_trip_periods() -> list[dict]:
     """
     (ДЛЯ БУХГАЛТЕРА) Возвращает список уникальных неоплаченных периодов.

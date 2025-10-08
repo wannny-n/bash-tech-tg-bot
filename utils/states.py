@@ -18,6 +18,7 @@ class ReportState(StatesGroup):
     choosing_condition = State()
     asking_about_mileage = State()  # <-- НОВОЕ
     entering_mileage = State()
+    confirming_report = State()
 
 # Файл: /utils/states.py
 class MarkTOState(StatesGroup):
@@ -39,6 +40,7 @@ class AddContragentState(StatesGroup):
 class ManageObjectState(StatesGroup):
     choosing_object_to_close = State()
     confirming_close = State()
+    entering_close_date = State()
 
 class AddPaymentState(StatesGroup):
     choosing_contragent = State()
@@ -104,6 +106,7 @@ class EditContractState(StatesGroup):
     choosing_vehicle_for_rate_change = State()
     entering_new_rate = State()
     entering_change_date = State()
+    entering_stop_date_manual = State()
 
 class BroadcastState(StatesGroup):
     entering_message = State()

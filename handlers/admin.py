@@ -416,47 +416,6 @@ async def proxy_accountant_pay(query: CallbackQuery, state: FSMContext):
     await proxy_start_accountant_payment(query.message, state)
 
 
-@router.callback_query(WaybillDecision.filter(F.action == "approve"))
-async def approve_waybill(query: CallbackQuery, callback_data: WaybillDecision, bot: Bot):
-    """Обрабатывает принятие путевого листа."""
-    driver_id = callback_data.driver_id
-
-    # Редактируем сообщение у админа, убирая кнопки
-    await query.message.edit_caption(caption=query.message.caption + "\n\n<b>✅ ПРИНЯТО</b> (администратором)")
-
-    # Опционально: можно отправить уведомление машинисту, что его лист принят
-    try:
-        await bot.send_message(driver_id, "👍 Ваш путевой лист был принят администратором.")
-    except Exception as e:
-        logging.warning(f"Не удалось отправить уведомление о принятии путевого листа машинисту {driver_id}: {e}")
-
-    await query.answer("Статус обновлен: ПРИНЯТО")
-
-
-@router.callback_query(WaybillDecision.filter(F.action == "reject"))
-async def reject_waybill(query: CallbackQuery, callback_data: WaybillDecision, bot: Bot):
-    """Обрабатывает отклонение путевого листа."""
-    driver_id = callback_data.driver_id
-
-    # Редактируем сообщение у админа
-    await query.message.edit_caption(caption=query.message.caption + "\n\n<b>❌ ОТКЛОНЕНО</b> (администратором)")
-
-    # Формируем и отправляем сообщение машинисту
-    rejection_text = (
-        "❗️ <b>Ваш путевой лист был отклонен.</b>\n\n"
-        "<u>Возможные причины:</u>\n"
-        "- Фотографии нечеткие, данные не читаются.\n"
-        "- Документ сфотографирован не полностью.\n"
-        "- Не соблюдены условия съемки (темный фон, ровное освещение).\n\n"
-        "Пожалуйста, сделайте новые, более качественные фотографии и сдайте путевой лист заново."
-    )
-
-    try:
-        await bot.send_message(driver_id, rejection_text)
-    except Exception as e:
-        logging.warning(f"Не удалось отправить уведомление об отклонении путевого листа машинисту {driver_id}: {e}")
-
-    await query.answer("Статус обновлен: ОТКЛОНЕНО. Уведомление отправлено машинисту.")
 
 @router.callback_query(F.data == "proxy:manager_add")
 async def proxy_manager_add(query: CallbackQuery, state: FSMContext):

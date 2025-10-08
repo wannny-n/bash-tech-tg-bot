@@ -17,8 +17,8 @@ from db import database as db
 from handlers.driver import VehicleTypeCallback, get_vehicle_types_keyboard, get_vehicles_keyboard
 
 router = Router()
-router.message.filter(RoleFilter(["Менеджер", "Админ"]))
-router.callback_query.filter(RoleFilter(["Менеджер", "Админ"]))
+router.message.filter(RoleFilter(["Менеджер", "Бухгалтер", "Админ"]))
+router.callback_query.filter(RoleFilter(["Менеджер", "Бухгалтер", "Админ"]))
 
 
 # --- CallbackData для этого файла ---
@@ -170,37 +170,71 @@ async def start_manage_objects(message: Message, state: FSMContext):
 @router.callback_query(ManageObjectState.choosing_object_to_close, SelectObjectToClose.filter())
 async def handle_object_to_close(query: CallbackQuery, callback_data: SelectObjectToClose, state: FSMContext):
     row_num = callback_data.row_num
+
+    # Сохраняем номер строки для следующего шага
+    await state.update_data(row_num_for_close=row_num)
+
+    # Находим текст кнопки для красивого отображения
     object_text = ""
     for row in query.message.reply_markup.inline_keyboard:
         button = row[0]
         if button.callback_data == callback_data.pack():
             object_text = button.text
             break
+
+    today_str = datetime.now().strftime('%d.%m')
     await query.message.edit_text(
-        f"Объект:\n<b>{object_text}</b>\n\nбудет отмечен как 'Завершен'.\n\n<b>Подтверждаете?</b>")
-    builder = InlineKeyboardBuilder()
-    builder.button(text="✅ Да, завершить", callback_data=f"confirm_close:{row_num}")
-    builder.button(text="❌ Отмена", callback_data="cancel_close")
-    await query.message.edit_reply_markup(reply_markup=builder.as_markup())
-    await state.set_state(ManageObjectState.confirming_close)
+        f"Объект:\n<b>{object_text}</b>\n\n"
+        f"Введите дату завершения в формате <b>ДД.ММ</b>\n"
+        f"Например: <code>{today_str}</code>"
+    )
+    await state.set_state(ManageObjectState.entering_close_date)
 
 
-@router.callback_query(ManageObjectState.confirming_close, F.data.startswith("confirm_close:"))
-async def confirm_close_object(query: CallbackQuery, state: FSMContext):
-    row_num = int(query.data.split(":")[1])
-    success = sheets_api.close_object(row_num)
-    if success:
-        await query.message.edit_text("✅ Объект успешно переведен в статус 'Завершен'.")
-    else:
-        await query.message.edit_text("❗️ Произошла ошибка при обновлении статуса.")
-    await state.clear()
+@router.message(ManageObjectState.entering_close_date)
+async def confirm_close_object(message: Message, state: FSMContext):
+    """Обрабатываем введенную дату и закрываем объект"""
+    try:
+        # Парсим дату в формате ДД.ММ
+        date_input = message.text.strip()
+
+        # Добавляем текущий год
+        current_year = datetime.now().year
+        close_date = datetime.strptime(f"{date_input}.{current_year}", '%d.%m.%Y')
+
+        # Получаем сохраненный номер строки
+        user_data = await state.get_data()
+        row_num = user_data.get('row_num_for_close')
+
+        if not row_num:
+            await message.answer("❗️ Ошибка: не найден номер строки. Попробуйте начать заново.")
+            await state.clear()
+            return
+
+        # Вызываем функцию API с датой
+        success = sheets_api.close_object(row_num, close_date)
+
+        if success:
+            await message.answer(
+                f"✅ Объект успешно переведен в статус 'Завершен' с <b>{close_date.strftime('%d.%m.%Y')}</b>."
+            )
+        else:
+            await message.answer("❗️ Произошла ошибка при обновлении статуса.")
+
+        await state.clear()
+
+    except ValueError:
+        await message.answer(
+            "❌ <b>Неверный формат даты!</b>\n\n"
+            "Пожалуйста, введите дату в формате <b>ДД.ММ</b>\n"
+            "Например: <code>15.12</code> или <code>01.05</code>"
+        )
 
 
 @router.callback_query(ManageObjectState.confirming_close, F.data == "cancel_close")
 async def cancel_close_object(query: CallbackQuery, state: FSMContext):
     await query.message.edit_text("Действие отменено.")
     await state.clear()
-
 
 # === БЛОК 3: ДИАЛОГ КОРРЕКТИРОВКИ ЧАСОВ ===
 
@@ -394,13 +428,11 @@ async def choose_contract_action(query: CallbackQuery, state: FSMContext):
 @router.callback_query(EditContractState.choosing_action, ContractAction.filter(F.action == "stop_vehicle"))
 async def stop_vehicle_start(query: CallbackQuery, state: FSMContext):
     user_data = await state.get_data()
-    # Получаем его заново, чтобы иметь самые свежие данные
     active_contracts = sheets_api.get_active_contracts_for_editing()
     target_contract = None
     for contract in active_contracts:
-        # <<< ВОТ ИСПРАВЛЕНИЕ: Используем новые ключи из state >>>
         if contract['contragent'] == user_data.get('contragent_name') and \
-           contract['object'] == user_data.get('object_name'):
+                contract['object'] == user_data.get('object_name'):
             target_contract = contract
             break
 
@@ -413,33 +445,77 @@ async def stop_vehicle_start(query: CallbackQuery, state: FSMContext):
     for vehicle in target_contract['vehicles']:
         builder.button(
             text=f"Остановить {vehicle['gos_nomer']}",
-            # Передаем номер строки, который нужно обновить
             callback_data=f"stop_vehicle_row:{vehicle['row_num']}"
         )
     builder.adjust(1)
 
     await query.message.edit_text("Какую машину остановить на этом объекте?", reply_markup=builder.as_markup())
-    # Это состояние используется только для того, чтобы следующий хендлер сработал
     await state.set_state(EditContractState.entering_stop_date)
 
+
 @router.callback_query(EditContractState.entering_stop_date, F.data.startswith("stop_vehicle_row:"))
-async def stop_vehicle_confirm(query: CallbackQuery, state: FSMContext):
+async def stop_vehicle_ask_date(query: CallbackQuery, state: FSMContext):
+    """Запрашиваем дату остановки у пользователя"""
     row_num = int(query.data.split(":")[1])
 
-    # Просто вызываем функцию API
-    success = sheets_api.stop_vehicle_on_object(row_num, datetime.now())
+    # Сохраняем номер строки для следующего шага
+    await state.update_data(row_num_for_stop=row_num)
 
-    if success:
-        await query.message.edit_text(f"✅ Готово! Работа техники на объекте остановлена с сегодняшнего дня.")
-    else:
-        await query.message.edit_text("❗️ Произошла ошибка при обновлении данных.")
+    # Получаем госномер для красивого сообщения
+    gos_nomer = ""
+    for row in query.message.reply_markup.inline_keyboard:
+        button = row[0]
+        if button.callback_data == query.data:
+            gos_nomer = button.text.replace("Остановить ", "")
+            break
 
-    await state.clear()
+    today_str = datetime.now().strftime('%d.%m')
+    await query.message.edit_text(
+        f"Выбрана машина: <b>{gos_nomer}</b>\n\n"
+        f"Введите дату остановки в формате <b>ДД.ММ</b>\n"
+        f"Например: <code>{today_str}</code>"
+    )
+    await state.set_state(EditContractState.entering_stop_date_manual)
 
 
-# Файл: /handlers/manager.py
+@router.message(EditContractState.entering_stop_date_manual)
+async def stop_vehicle_confirm(message: Message, state: FSMContext):
+    """Обрабатываем введенную дату и останавливаем технику"""
+    try:
+        # Парсим дату в формате ДД.ММ
+        date_input = message.text.strip()
 
-# ...
+        # Добавляем текущий год
+        current_year = datetime.now().year
+        stop_date = datetime.strptime(f"{date_input}.{current_year}", '%d.%m.%Y')
+
+        # Получаем сохраненный номер строки
+        user_data = await state.get_data()
+        row_num = user_data.get('row_num_for_stop')
+
+        if not row_num:
+            await message.answer("❗️ Ошибка: не найден номер строки. Попробуйте начать заново.")
+            await state.clear()
+            return
+
+        # Вызываем функцию API
+        success = sheets_api.stop_vehicle_on_object(row_num, stop_date)
+
+        if success:
+            await message.answer(
+                f"✅ Готово! Работа техники на объекте остановлена с <b>{stop_date.strftime('%d.%m.%Y')}</b>."
+            )
+        else:
+            await message.answer("❗️ Произошла ошибка при обновлении данных.")
+
+        await state.clear()
+
+    except ValueError:
+        await message.answer(
+            "❌ <b>Неверный формат даты!</b>\n\n"
+            "Пожалуйста, введите дату в формате <b>ДД.ММ</b>\n"
+            "Например: <code>15.12</code> или <code>01.05</code>"
+        )
 
 # === ВЕТКА 2: ДОБАВЛЕНИЕ ТЕХНИКИ К СУЩЕСТВУЮЩЕМУ ОБЪЕКТУ ===
 

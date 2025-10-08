@@ -94,7 +94,13 @@ async def main() -> None:
         daily_salary_update_job_wrapper,
         trigger='cron', hour=5, minute=40  # Каждый день в 7 утра
     )
-    scheduler.add_job(daily_tech_timesheet_update_job_wrapper, trigger='cron', hour=22, minute=53)
+    scheduler.add_job(
+        daily_tech_timesheet_update_job_wrapper,
+        trigger='interval',
+        hours=1
+    )
+
+
     scheduler.add_job(
         driver_inactivity_check_job_wrapper,
         trigger='cron', hour=9, minute=16,  # Понедельник и Четверг в 11:00

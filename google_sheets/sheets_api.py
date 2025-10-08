@@ -13,41 +13,75 @@ import gspread.utils
 # --- Константы ---
 CREDENTIALS_FILE = 'credentials.json'
 SPREADSHEET_NAME = 'Учет Спецтехники'
-TRIP_PAYMENT_RATE = 850  # Новая ставка командировочных
+TRIP_PAYMENT_RATE = 700  # Новая ставка командировочных
 KM_RATE = 5.5
-# --- Глобальная переменная для хранения подключения ---
 sh = None
 
 
-# === БЛОК 1: Подключение и вспомогательные функции ===
-
+# === ЗАМЕНИТЬ ФУНКЦИЮ get_spreadsheet НА ЭТУ ВЕРСИЮ С КЕШИРОВАНИЕМ ===
 def get_spreadsheet():
-    """Функция-менеджер подключения. Возвращает или устанавливает подключение."""
+    """Функция-менеджер подключения. Возвращает существующее или устанавливает новое."""
     global sh
     if sh is not None:
+        # Если подключение уже есть, просто возвращаем его
         return sh
     try:
-        logging.info("Устанавливаем новое подключение к Google Sheets...")
+        logging.info("Устанавливаем новое подключение к Google Sheets (первый запуск или сброс)...")
         gc = gspread.service_account(filename=CREDENTIALS_FILE)
         sh = gc.open(SPREADSHEET_NAME)
         logging.info("Успешно подключился к Google Sheets.")
         return sh
     except Exception as e:
         logging.critical(f"Критическая ошибка подключения к Google Sheets: {e}", exc_info=True)
+        # Важно сбросить sh, чтобы при следующем вызове была попытка переподключения
+        sh = None
         return None
 
+# Файл: /google_sheets/sheets_api.py
 
+# ... (после функции get_spreadsheet)
+
+# === ДОБАВИТЬ НОВУЮ ФУНКЦИЮ ===
+def refresh_spreadsheet_connection():
+    """
+    Принудительно сбрасывает текущее подключение к Google Sheets.
+    Следующий вызов get_spreadsheet() установит новое соединение.
+    """
+    global sh
+    logging.info("Принудительное обновление соединения с Google Sheets...")
+    sh = None
+    # Вызываем get_spreadsheet, чтобы сразу же установить новое соединение
+    return get_spreadsheet()
+
+
+# Файл: /google_sheets/sheets_api.py
+
+# === ЗАМЕНИТЬ СТАРУЮ ФУНКЦИЮ to_float НА ЭТУ ===
 def to_float(value) -> float:
-    """Надежно преобразует любое значение из Google Sheets в float."""
+    """
+    Надежно преобразует любое значение из Google Sheets в float.
+    Справляется с пробелами, запятыми-разделителями и десятичными точками/запятыми.
+    """
     if value is None:
         return 0.0
-    str_value = str(value)
-    cleaned_value = str_value.replace(' ', '').replace('\xa0', '').replace(',', '.')
+
+    str_value = str(value).strip()
+
+    # Сначала удаляем все пробелы и символы валют, которые могут мешать
+    # Затем удаляем запятые, которые используются как разделители тысяч (e.g., "1,000,000")
+    # Это безопасно, так как мы еще не обрабатывали десятичный разделитель.
+    cleaned_value = str_value.replace(' ', '').replace('\xa0', '').replace('₽', '').replace(',', '')
+
+    # В cleaned_value теперь может быть точка как десятичный разделитель (американский формат)
+    # или вообще без разделителя. `float()` это обработает.
+    # Если бы у вас был европейский формат (123,45), то .replace(',', '.') был бы нужен после удаления тысяч.
+    # Но так как запятая-тысячная уже удалена, эта строка становится простой.
+
     try:
         return float(cleaned_value)
     except (ValueError, TypeError):
+        # Если после всех чисток все равно ошибка, возвращаем 0
         return 0.0
-
 
 def normalize_phone(phone: str) -> str:
     """Приводит любой номер телефона к единому формату '7...'."""
@@ -67,39 +101,72 @@ def normalize_phone(phone: str) -> str:
 
 # Файл: /google_sheets/sheets_api.py
 
+# Файл: /google_sheets/sheets_api.py
+# ЗАМЕНИТЬ СТАРУЮ ФУНКЦИЮ add_raw_data_row НА ЭТУ
+
 def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: datetime | None = None,
-                     shift: str | None = None):
+                     shift: str | None = None) -> bool:
     """
-    Добавляет строку в raw_data, САМОСТОЯТЕЛЬНО рассчитывая
-    имя контрагента и сумму реализации.
+    Добавляет или ОБНОВЛЯЕТ строку в raw_data.
+    Если запись за этот день, на этой технике и в эту смену уже существует,
+    старая запись удаляется, а новая добавляется.
     """
     spreadsheet = get_spreadsheet()
     if not spreadsheet:
-        logging.warning("Не могу добавить запись, нет подключения.")
+        logging.warning("Не могу добавить/обновить запись, нет подключения.")
         return False
     try:
-        # --- 1. Сбор всех необходимых данных ---
         worksheet_raw = spreadsheet.worksheet("raw_data")
+
+        # --- БЛОК ПОИСКА И УДАЛЕНИЯ ДУБЛИКАТА ---
+        all_records = worksheet_raw.get_all_records()
+        row_to_delete = -1
+
+        if report_date_obj is None: report_date_obj = datetime.now()
+        report_date_str = report_date_obj.strftime('%d.%m.%Y')
+        gos_nomer_to_check = report_data.get('gos_nomer')
+
+        # Идем по таблице с конца, чтобы найти самый свежий дубликат
+        for i in range(len(all_records) - 1, -1, -1):
+            record = all_records[i]
+            try:
+                record_date = datetime.strptime(record.get('Дата и время записи').split(' ')[0], '%d.%m.%Y')
+                record_phone = normalize_phone(record.get('Телефон машиниста'))
+                record_gos_nomer = record.get('Госномер')
+
+                # Определяем смену записи из таблицы (до 15:00 - день, после - ночь)
+                record_hour = datetime.strptime(record.get('Дата и время записи'), '%d.%m.%Y %H:%M:%S').hour
+                record_shift = 'day' if record_hour < 15 else 'night'
+
+                # Ключевое условие для поиска дубликата
+                if (record_phone == normalize_phone(user_phone) and
+                        record_date.strftime('%d.%m.%Y') == report_date_str and
+                        record_gos_nomer == gos_nomer_to_check and
+                        record_shift == shift):
+                    # +2, т.к. get_all_records() не считает шапку, а нумерация gspread с 1
+                    row_to_delete = i + 2
+                    logging.info(f"Найден дубликат отчета в строке {row_to_delete}. Он будет перезаписан.")
+                    break
+            except (ValueError, TypeError):
+                continue
+
+        if row_to_delete != -1:
+            worksheet_raw.delete_rows(row_to_delete)
+        # --- КОНЕЦ БЛОКА ---
+
+        # --- Старая логика добавления (остается без изменений) ---
         worksheet_contragents = spreadsheet.worksheet("contragents_details")
         all_contracts = worksheet_contragents.get_all_records()
-
-        if report_date_obj is None:
-            report_date_obj = datetime.now()
-
         shift_hour = 10 if shift == 'day' else 20
         final_datetime = report_date_obj.replace(hour=shift_hour, minute=0, second=0, microsecond=0)
         report_timestamp_str = final_datetime.strftime('%d.%m.%Y %H:%M:%S')
-
-        gos_nomer = report_data.get('gos_nomer')
         work_hours = to_float(report_data.get('work_hours', 0))
 
-        # --- 2. Логика расчета "на лету" ---
         contragent_name = "Нет контрагента"
         realization_sum = 0
-
-        if gos_nomer:
+        if gos_nomer_to_check:
             for contract in all_contracts:
-                if contract.get('Госномер') == gos_nomer:
+                if contract.get('Госномер') == gos_nomer_to_check:
                     is_active = False
                     try:
                         start_date = datetime.strptime(contract.get('Дата начала'), '%d.%m.%Y')
@@ -108,45 +175,29 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
                         if start_date <= report_date_obj < end_date and contract.get('Статус') == 'В работе':
                             is_active = True
                     except (ValueError, TypeError):
-                        is_active = False
+                        pass  # is_active останется False
                     if is_active:
                         contragent_name = contract.get('Контрагент')
                         rate = to_float(contract.get('Ставка часа'))
                         realization_sum = work_hours * rate
                         break
 
-        # --- 3. Формируем и записываем полную строку ---
         row_to_insert = [
-            report_timestamp_str,
-            user_phone,
-            report_data.get('day_type', ''),
-            gos_nomer,
-            to_float(report_data.get('repair_hours', 0)),
-            work_hours,
-            to_float(report_data.get('fuel', 0)),
-            report_data.get('status', ''),
-            contragent_name,
-            realization_sum,
-            report_data.get('condition_rating', ''),
-            to_float(report_data.get('mileage', 0))  # <-- НОВАЯ СТРОКА ДЛЯ ПРОБЕГА
+            report_timestamp_str, user_phone, report_data.get('day_type', ''),
+            gos_nomer_to_check, to_float(report_data.get('repair_hours', 0)),
+            work_hours, to_float(report_data.get('fuel', 0)),
+            report_data.get('status', ''), contragent_name, realization_sum,
+            report_data.get('condition_rating', ''), to_float(report_data.get('mileage', 0))
         ]
 
         worksheet_raw.append_row(row_to_insert, value_input_option='USER_ENTERED')
-
-        logging.info(f"Данные для {user_phone} успешно рассчитаны и записаны в raw_data.")
+        logging.info(f"Данные для {user_phone} успешно записаны в raw_data.")
         return True
 
     except Exception as e:
         logging.error(f"Произошла ошибка при записи в лист 'raw_data': {e}", exc_info=True)
         return False
 
-# Файл: /google_sheets/sheets_api.py
-
-# Файл: /google_sheets/sheets_api.py
-
-# Файл: /google_sheets/sheets_api.py
-
-# Файл: /google_sheets/sheets_api.py
 
 def get_driver_monthly_summary(user_phone: str) -> dict | None:
     """
@@ -240,7 +291,8 @@ def get_driver_monthly_summary(user_phone: str) -> dict | None:
             "trip_total_accrued": int(total_accrued_trip),
             "trip_total_paid": int(total_paid_trip),
             "trip_balance": int(balance_trip),
-            "mileage": int(accrued_mileage_payment)
+            "mileage": int(accrued_mileage_payment),
+            "accrued_base_trip": int(accrued_base_trip)
         }
     except Exception as e:
         logging.error(f"Критическая ошибка при получении сводки для {user_phone}: {e}", exc_info=True)
@@ -584,15 +636,18 @@ def get_active_objects() -> list[dict]:
         logging.error(f"Ошибка при получении списка активных объектов: {e}", exc_info=True)
         return []
 
-def close_object(row_num: int) -> bool:
-    """Изменяет статус объекта на 'Завершен' и ставит дату завершения (колонки E, G)."""
+def close_object(row_num: int, close_date: datetime) -> bool:
+    """Изменяет статус объекта на 'Завершен' и ставит дату завершения."""
     spreadsheet = get_spreadsheet()
     if not spreadsheet: return False
     try:
         worksheet = spreadsheet.worksheet("contragents_details")
-        worksheet.update_cell(row_num, 5, "Завершен") # E: Статус
-        worksheet.update_cell(row_num, 7, datetime.now().strftime('%d.%m.%Y')) # G: Дата завершения
-        logging.info(f"Объект в строке {row_num} закрыт.")
+        # J: Дата завершения (столбец 10), K: Статус (столбец 11)
+        worksheet.batch_update([
+            {'range': f'J{row_num}', 'values': [[close_date.strftime('%d.%m.%Y')]]},
+            {'range': f'K{row_num}', 'values': [['Завершен']]}
+        ])
+        logging.info(f"Объект в строке {row_num} закрыт с датой {close_date.strftime('%d.%m.%Y')}.")
         return True
     except Exception as e:
         logging.error(f"Ошибка при закрытии объекта в строке {row_num}: {e}", exc_info=True)
@@ -601,22 +656,51 @@ def close_object(row_num: int) -> bool:
 def get_contragent_summary(contragent_name: str) -> dict | None:
     """Получает финансовую сводку по контрагенту из 'contragents_debts'."""
     spreadsheet = get_spreadsheet()
-    if not spreadsheet: return None
+    if not spreadsheet:
+        logging.error(f"Сводка для '{contragent_name}': нет подключения к Sheets.")
+        return None
+
+    logging.info(f"Начинаю поиск сводки для контрагента: '{contragent_name}'")
     try:
         worksheet = spreadsheet.worksheet("contragents_debts")
+
+        # Ищем ячейку с именем контрагента
         cell = worksheet.find(contragent_name, in_column=1)
         if not cell:
             logging.warning(f"Контрагент '{contragent_name}' не найден в листе contragents_debts.")
-            return {"total_realization": 0, "total_payment": 0, "debt": 0}
-        row_values = worksheet.row_values(cell.row)
-        while len(row_values) < 4: row_values.append('0')
-        return {
-            'total_realization': to_float(row_values[1]), 'total_payment': to_float(row_values[2]),
-            'debt': to_float(row_values[3])
+            return {"total_realization": 0.0, "total_payment": 0.0, "debt": 0.0}
+
+        logging.info(f"Контрагент '{contragent_name}' найден в строке {cell.row}.")
+
+        # --- КЛЮЧЕВОЕ ИЗМЕНЕНИЕ ---
+        # Запрашиваем всю строку, получая СЫРЫЕ, НЕФОРМАТИРОВАННЫЕ числовые значения.
+        # Это самый надежный способ избежать проблем с форматами "1,234,567.89".
+        row_range = f'B{cell.row}:D{cell.row}'
+        values = worksheet.get(row_range, value_render_option='UNFORMATTED_VALUE')
+
+        # 'values' будет в формате [[val_B, val_C, val_D]].
+        # Если строка пустая, gspread может вернуть [[], [], []] или что-то подобное.
+        row_values = values[0] if values else []
+        logging.info(f"Получены сырые значения для строки {cell.row}: {row_values}")
+
+        # Безопасно извлекаем и преобразуем значения
+        realization = to_float(row_values[0] if len(row_values) > 0 else 0)
+        payment = to_float(row_values[1] if len(row_values) > 1 else 0)
+        debt = to_float(row_values[2] if len(row_values) > 2 else 0)
+
+        result = {
+            'total_realization': realization,
+            'total_payment': payment,
+            'debt': debt
         }
+
+        logging.info(f"Сводка для '{contragent_name}' успешно сформирована: {result}")
+        return result
+
     except Exception as e:
-        logging.error(f"Ошибка при получении сводки по контрагенту '{contragent_name}': {e}", exc_info=True)
+        logging.error(f"Критическая ошибка при получении сводки для '{contragent_name}': {e}", exc_info=True)
         return None
+
 
 def get_all_contragents() -> list[dict]:
     """Возвращает список всех контрагентов из 'contragents_debts'."""
@@ -630,6 +714,9 @@ def get_all_contragents() -> list[dict]:
         logging.error(f"Ошибка при получении списка контрагентов: {e}", exc_info=True)
         return []
 
+
+# Файл: /google_sheets/sheets_api.py
+
 def add_payment(row_num: int, amount: float) -> bool:
     """Добавляет (прибавляет) сумму оплаты к существующей в 'contragents_debts'."""
     spreadsheet = get_spreadsheet()
@@ -638,13 +725,17 @@ def add_payment(row_num: int, amount: float) -> bool:
         worksheet = spreadsheet.worksheet("contragents_debts")
         current_payment = to_float(worksheet.cell(row_num, 3).value)
         new_payment = current_payment + amount
-        worksheet.update_cell(row_num, 3, new_payment)
+
+        # --- ВОТ КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ ---
+        # Мы используем метод .update() с опцией USER_ENTERED.
+        # 'C' - это третий столбец (Оплата)
+        worksheet.update(f'C{row_num}', [[new_payment]], value_input_option='USER_ENTERED')
+
         logging.info(f"Обновлена оплата в строке {row_num}. Старое: {current_payment}, новое: {new_payment}")
         return True
     except Exception as e:
         logging.error(f"Ошибка при добавлении оплаты в строке {row_num}: {e}", exc_info=True)
         return False
-
 
 # === БЛОК 6: Функции для автоматических отчетов ===
 
@@ -1996,8 +2087,7 @@ def recalculate_realization_for_row(row_num: int):
 
 def get_contract_details_for_recalculation(row_num: int) -> dict | None:
     """
-    НОВАЯ ФУНКЦИЯ: Получает госномер и дату начала из строки в contragents_details.
-    Нужна, чтобы запустить массовый пересчет.
+    Получает госномер и дату начала из строки в contragents_details.
     """
     spreadsheet = get_spreadsheet()
     if not spreadsheet: return None
@@ -2006,12 +2096,11 @@ def get_contract_details_for_recalculation(row_num: int) -> dict | None:
         row_values = worksheet.row_values(row_num)
         if len(row_values) < 9: return None
         return {
-            'gos_nomer': row_values[3], # D: Госномер
-            'start_date': datetime.strptime(row_values[8], '%d.%m.%Y') # I: Дата начала
+            'gos_nomer': row_values[3],  # D: Госномер (индекс 3, т.к. нумерация с 0)
+            'start_date': datetime.strptime(row_values[8], '%d.%m.%Y')  # I: Дата начала (индекс 8)
         }
     except Exception:
         return None
-
 
 def recalculate_realization_for_vehicle(gos_nomer: str, from_date: datetime):
     """

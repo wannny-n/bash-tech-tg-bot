@@ -47,10 +47,10 @@ def get_mechanic_main_keyboard() -> ReplyKeyboardMarkup:
 
 
 # Файл: /keyboards/reply.py
-
+new_contract_button = KeyboardButton(text="➕ Новый договор")
 def get_manager_main_keyboard() -> ReplyKeyboardMarkup:
     """Создает новую, мощную клавиатуру для Менеджера."""
-    new_contract_button = KeyboardButton(text="➕ Новый договор")
+
     edit_contract_button = KeyboardButton(text="✏️ Изменить договор")
     add_payment_button = KeyboardButton(text="💸 Провести оплату")
     correct_hours_button = KeyboardButton(text="🔧 Скорректировать часы")  # <-- НОВАЯ
@@ -72,6 +72,7 @@ def get_accountant_main_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [add_payment_button],
             [pay_command],
+            [new_contract_button],
             [main_menu_button]
             # <-- ДОБАВЛЯЕМ
         ],

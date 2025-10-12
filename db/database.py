@@ -7,10 +7,12 @@ import json
 # Путь к файлу базы данных
 DB_PATH = 'db/users.db'
 
+
 def init_db():
-    """Инициализирует базу данных и создает таблицу, если она не существует."""
+    """Инициализирует базу данных и создает таблицы, если они не существуют."""
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
+        # Ваша основная таблица пользователей
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -20,6 +22,13 @@ def init_db():
                 registration_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
+        # --- НАШЕ ИЗМЕНЕНИЕ: Добавляем создание новой таблицы ---
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS trawl_drivers (
+                user_id INTEGER PRIMARY KEY,
+                FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE
+            )
+        """)
         conn.commit()
 
 def add_user(user_id: int, phone_number: str, full_name: str, role: str):
@@ -143,3 +152,58 @@ def get_users_by_role(role_name: str) -> list:
 
     conn.close()
     return users
+
+
+
+# db/database.py
+
+# ... (весь ваш существующий код до этого места) ...
+
+# === НОВЫЕ ФУНКЦИИ ДЛЯ РАБОТЫ С ВОДИТЕЛЯМИ ТРАЛА ===
+
+def add_trawl_driver(user_id: int):
+    """
+    Добавляет ID пользователя в список водителей трала.
+    Использует INSERT OR IGNORE, чтобы избежать ошибок, если ID уже существует.
+    """
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("INSERT OR IGNORE INTO trawl_drivers (user_id) VALUES (?)", (user_id,))
+            conn.commit()
+    except sqlite3.Error as e:
+        # В реальном приложении здесь лучше использовать logging
+        print(f"Ошибка при добавлении водителя трала {user_id}: {e}")
+
+def is_trawl_driver(user_id: int) -> bool:
+    """
+    Проверяет, есть ли ID пользователя в таблице водителей трала.
+    Возвращает True, если есть, и False, если нет или произошла ошибка.
+    """
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM trawl_drivers WHERE user_id = ?", (user_id,))
+            return cursor.fetchone() is not None
+    except sqlite3.Error as e:
+        print(f"Ошибка при проверке водителя трала {user_id}: {e}")
+        return False
+
+# db/database.py
+# ... (весь ваш существующий код) ...
+
+# === НОВАЯ ФУНКЦИЯ ДЛЯ ПОЛУЧЕНИЯ ВСЕХ ВОДИТЕЛЕЙ ТРАЛОВ ===
+
+def get_trawl_driver_ids() -> list[int]:
+    """
+    Возвращает список user_id всех пользователей из таблицы trawl_drivers.
+    """
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT user_id FROM trawl_drivers')
+            # Преобразуем список кортежей [(123,), (456,)] в простой список [123, 456]
+            return [item[0] for item in cursor.fetchall()]
+    except sqlite3.Error as e:
+        print(f"Ошибка при получении ID водителей трала: {e}")
+        return []

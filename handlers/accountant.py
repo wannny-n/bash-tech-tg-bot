@@ -12,8 +12,8 @@ from aiogram.filters.callback_data import CallbackData
 from filters.role_filter import RoleFilter
 from handlers import manager
 from handlers.driver import WaybillDecision
-from utils.states import AddPaymentState, CloseTripPaymentState
-from google_sheets import sheets_api
+from utils.states import AddPaymentState, CloseTripPaymentState, CloseOversizedPaymentState
+from google_sheets import sheets_api, trawl_sheets_api
 from db.database import get_user_role  # <-- Убедись, что этот импорт есть в начале файла
 
 router = Router()
@@ -27,6 +27,129 @@ class SelectContragentForPayment(CallbackData, prefix="pay_contr"):
     name: str
 
 
+# handlers/accountant_trawl.py
+
+
+
+router = Router()
+router.message.filter(RoleFilter(["Бухгалтер", "Админ"]))
+router.callback_query.filter(RoleFilter(["Бухгалтер", "Админ"]))
+
+
+# --- CallbackData для диалога ---
+class SelectOversizedPeriod(CallbackData, prefix="sel_ov_period"):
+    period: str
+
+
+class SelectOversizedDriver(CallbackData, prefix="sel_ov_driver"):
+    row_num: int
+
+
+class ConfirmOversizedPayment(CallbackData, prefix="conf_ov_pay"):
+    row_num: int
+
+
+# --- Запуск диалога ---
+@router.message(F.text == "💸 Оплатить негабарит")
+async def start_close_oversized_payment(message: Message, state: FSMContext):
+    await state.clear()
+    periods = trawl_sheets_api.get_unpaid_oversized_periods()
+    if not periods:
+        await message.answer("На данный момент нет неоплаченных периодов по негабариту.")
+        return
+
+    builder = InlineKeyboardBuilder()
+    for p in periods:
+        builder.button(text=p['period'], callback_data=SelectOversizedPeriod(period=p['period']))
+    builder.adjust(1)
+
+    await message.answer("<b>Шаг 1/2:</b> Выберите период для выплаты за негабарит:", reply_markup=builder.as_markup())
+    await state.set_state(CloseOversizedPaymentState.choosing_period)
+
+
+# --- Шаг 1: Выбор периода ---
+@router.callback_query(CloseOversizedPaymentState.choosing_period, SelectOversizedPeriod.filter())
+async def handle_oversized_period(query: CallbackQuery, callback_data: SelectOversizedPeriod, state: FSMContext):
+    period = callback_data.period
+    await state.update_data(period=period)
+
+    drivers = trawl_sheets_api.get_unpaid_drivers_for_oversized_period(period)
+    if not drivers:
+        await query.message.edit_text(f"В периоде <b>{period}</b> не найдено водителей с неоплаченным негабаритом.")
+        await state.clear()
+        return
+
+    builder = InlineKeyboardBuilder()
+    for driver in drivers:
+        payment_str = f"{trawl_sheets_api.to_float(driver.get('payment', 0)):,.2f} руб.".replace(',', ' ')
+        text = f"{driver.get('fio')} ({payment_str})"
+        builder.button(text=text, callback_data=SelectOversizedDriver(row_num=driver.get('row_num')))
+    builder.button(text="« Назад к выбору периода", callback_data="back_to_ov_periods")
+    builder.adjust(1)
+
+    await query.message.edit_text(f"<b>Шаг 2/2:</b> Выбран период <b>{period}</b>.\n\nВыберите водителя для оплаты:",
+                                  reply_markup=builder.as_markup())
+    await state.set_state(CloseOversizedPaymentState.choosing_driver)
+
+
+# --- Шаг 2: Выбор водителя ---
+@router.callback_query(CloseOversizedPaymentState.choosing_driver, SelectOversizedDriver.filter())
+async def handle_oversized_driver(query: CallbackQuery, callback_data: SelectOversizedDriver, state: FSMContext):
+    row_num = callback_data.row_num
+
+    driver_info_text = ""
+    for row in query.message.reply_markup.inline_keyboard:
+        for button in row:
+            if button.callback_data == callback_data.pack():
+                driver_info_text = button.text
+                break
+
+    fio = driver_info_text.split(' (')[0]
+    payment = driver_info_text.split(' (')[1].replace(')', '')
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Подтвердить выплату", callback_data=ConfirmOversizedPayment(row_num=row_num))
+    builder.button(text="« Назад к списку", callback_data="back_to_ov_drivers")
+    builder.adjust(1)
+
+    await query.message.edit_text(
+        f"<b>Подтверждение выплаты за негабарит:</b>\n\n"
+        f"<b>Водитель:</b> {fio}\n"
+        f"<b>Сумма к выплате:</b> {payment}\n\n"
+        f"Отметить эту выплату как <b>'Выплачено'</b>?",
+        reply_markup=builder.as_markup()
+    )
+    await state.set_state(CloseOversizedPaymentState.confirming_payment)
+
+
+# --- Шаг 3: Подтверждение и оплата ---
+@router.callback_query(CloseOversizedPaymentState.confirming_payment, ConfirmOversizedPayment.filter())
+async def process_oversized_payment(query: CallbackQuery, callback_data: ConfirmOversizedPayment, state: FSMContext):
+    row_num = callback_data.row_num
+    success = trawl_sheets_api.mark_oversized_payment_as_paid(row_num)
+
+    if success:
+        await query.answer("✅ Статус изменен на 'Выплачено'", show_alert=True)
+        # Обновляем список водителей в текущем периоде
+        user_data = await state.get_data()
+        await handle_oversized_period(query, SelectOversizedPeriod(period=user_data.get("period")), state)
+    else:
+        await query.answer("❗️ Ошибка при обновлении статуса", show_alert=True)
+        await query.message.edit_text("Произошла ошибка. Попробуйте снова.")
+        await state.clear()
+
+
+# --- Навигация "Назад" ---
+@router.callback_query(StateFilter(CloseOversizedPaymentState), F.data == "back_to_ov_drivers")
+async def back_to_ov_driver_list(query: CallbackQuery, state: FSMContext):
+    user_data = await state.get_data()
+    await handle_oversized_period(query, SelectOversizedPeriod(period=user_data.get("period")), state)
+
+
+@router.callback_query(StateFilter(CloseOversizedPaymentState), F.data == "back_to_ov_periods")
+async def back_to_ov_period_list(query: CallbackQuery, state: FSMContext):
+    await query.message.delete()  # Удаляем текущее сообщение с кнопками
+    await start_close_oversized_payment(query.message, state)
 def get_contragents_for_payment_keyboard(contragents: list[dict]):
     builder = InlineKeyboardBuilder()
     for contr in contragents:

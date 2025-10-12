@@ -75,6 +75,7 @@ def get_vehicle_types_keyboard(types: list[dict]):
     for v_type in types:
         builder.button(text=f"{v_type['code']} - {v_type['type']}",
                        callback_data=VehicleTypeCallback(v_type=v_type['type']))
+    builder.button(text="Трал (DAF/Shacman)", callback_data=VehicleTypeCallback(v_type="Трал"))
     builder.adjust(2)
     return builder.as_markup()
 
@@ -182,19 +183,34 @@ async def handle_manual_date_input(message: Message, state: FSMContext):
         await message.answer("<b>❗️ Неверный формат даты.</b>\nПожалуйста, введите дату в формате <b>ДД.ММ</b>.")
 
 
+# handlers/driver.py
+
 @router.callback_query(ReportState.choosing_shift, ShiftCallback.filter())
 async def handle_shift_choice(query: CallbackQuery, callback_data: ShiftCallback, state: FSMContext):
     await state.update_data(shift=callback_data.type)
+
+    # Получаем данные о дате, сохраненные на предыдущем шаге
+    user_data = await state.get_data()
+    report_date_obj = user_data.get('report_date_obj')
+
+    # Если что-то пошло не так и даты нет, прерываемся
+    if not report_date_obj:
+        await query.message.answer("Произошла ошибка, не удалось определить дату отчета. Начните заново.")
+        await state.clear()
+        return
+
     vehicle_types = sheets_api.get_vehicle_types()
     if not vehicle_types:
         await query.message.answer("В справочнике не найдены типы техники.")
         await state.clear()
         return
+
+    # Используем get_vehicle_types_keyboard, которая уже содержит кнопку "Трал"
     await query.message.edit_text("Выберите тип техники:", reply_markup=get_vehicle_types_keyboard(vehicle_types))
     await state.set_state(ReportState.choosing_vehicle_type)
 
-
-@router.callback_query(ReportState.choosing_vehicle_type, VehicleTypeCallback.filter())
+# СТАЛО:
+@router.callback_query(ReportState.choosing_vehicle_type, VehicleTypeCallback.filter(F.v_type != "Трал"))
 async def handle_vehicle_type(query: CallbackQuery, callback_data: VehicleTypeCallback, state: FSMContext):
     v_type = callback_data.v_type
     vehicles = sheets_api.get_vehicles_by_type(v_type)
@@ -205,7 +221,6 @@ async def handle_vehicle_type(query: CallbackQuery, callback_data: VehicleTypeCa
     await query.message.edit_text(f"Выбран тип: <b>{v_type}</b>\n\nТеперь выберите машину:",
                                   reply_markup=get_vehicles_keyboard(vehicles))
     await state.set_state(ReportState.choosing_vehicle)
-
 
 @router.callback_query(ReportState.choosing_vehicle, VehicleCallback.filter())
 async def handle_vehicle_choice(query: CallbackQuery, callback_data: VehicleCallback, state: FSMContext):

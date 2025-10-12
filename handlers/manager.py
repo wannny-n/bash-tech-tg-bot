@@ -122,17 +122,27 @@ async def enter_relocation_for_contract(message: Message, state: FSMContext):
         await message.answer("Пожалуйста, введите число.")
 
 
+from aiogram.exceptions import TelegramBadRequest
+
+
 @router.callback_query(NewContractState.entering_shift_type, F.data.startswith("set_shift:"))
 async def enter_shift_for_contract(query: CallbackQuery, state: FSMContext):
     shift_type = int(query.data.split(":")[1])
     await state.update_data(shift_type=shift_type)
-    await query.message.edit_text(f"Выбрано: <b>{shift_type} смен{'а' if shift_type == 1 else 'ы'}</b>.")
+    try:
+        await query.message.edit_text(f"Выбрано: <b>{shift_type} смен{'а' if shift_type == 1 else 'ы'}</b>.")
+    except TelegramBadRequest as e:
+        if "message is not modified" not in e.message:
+            # Если ошибка другая, ее лучше увидеть в логах
+            raise e
+
+    # Всегда отвечайте на callback, чтобы убрать "часики" с кнопки
+    await query.answer()
+
     today_str = datetime.now().strftime('%d.%m.%Y')
     await query.message.answer(
         f"<b>Шаг 8/8:</b> Введите дату начала работ в формате <b>ДД.ММ.ГГГГ</b> (например, {today_str}):")
     await state.set_state(NewContractState.entering_start_date)
-
-
 @router.message(NewContractState.entering_start_date)
 async def enter_start_date_and_finish(message: Message, state: FSMContext):
     try:

@@ -5,7 +5,7 @@ import asyncio
 from datetime import datetime, timedelta
 from aiogram import Bot
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-
+from google_sheets.trawl_sheets_api import check_trawl_maintenance_status # <-- ДОБАВИТЬ
 # Импортируем ВСЕ нужные нам функции из sheets_api
 from google_sheets.sheets_api import (
     update_moto_hours_daily,
@@ -188,8 +188,71 @@ async def driver_inactivity_check_job_wrapper(bot: Bot):
     logging.info(f"Сводка и запросы по {len(problem_drivers)} простаивающим машинистам отправлены.")
 
 # Файл: scheduler/tasks.py
+# scheduler/tasks.py
+# ... (другие ваши задачи) ...
 
-# ... (другие твои функции-обертки) ...
+# --- НОВАЯ ЗАДАЧА: Ежедневная проверка ТО для тралов ---
+# scheduler/tasks.py
+# ... (импорты)
+# Убедитесь, что эти импорты есть
+from db.database import get_user_ids_by_role, get_trawl_driver_ids
+from google_sheets.trawl_sheets_api import check_trawl_maintenance_status
+
+
+# ЗАМЕНИТЕ ЭТУ ФУНКЦИЮ
+async def trawl_maintenance_check_job_wrapper(bot: Bot):
+    """
+    Ежедневно проверяет статус ТО тралов и рассылает уведомления
+    Механикам, Админам и ВСЕМ ВОДИТЕЛЯМ ТРАЛОВ.
+    """
+    logging.info("SCHEDULER: Запуск задачи проверки ТО тралов...")
+
+    trucks_with_issues = await check_trawl_maintenance_status()
+
+    if not trucks_with_issues:
+        logging.info("SCHEDULER: Проблем с ТО тралов не найдено.")
+        return
+
+    # --- НАШИ ИЗМЕНЕНИЯ ---
+    # Получаем ID всех групп получателей
+    mechanic_ids = get_user_ids_by_role("Механик")
+    admin_ids = get_user_ids_by_role("Админ")
+    trawl_driver_ids = get_trawl_driver_ids()  # <--- Получаем ID водителей тралов из БД
+    # ---------------------
+
+    for truck in trucks_with_issues:
+        status = truck.get('status')
+        model = truck.get('model')
+        message_text = ""
+
+        # Формируем текст сообщения (как и раньше)
+        if status == 'warning':
+            remaining = int(truck.get('remaining', 0))
+            message_text = f"🟡 <b>Внимание! Скоро плановое ТО для {model}!</b> 🟡\n\nОсталось: <b>~{remaining}</b> км.\n\nПожалуйста, спланируйте заезд на сервис."
+        elif status == 'overdue':
+            overdue = int(truck.get('overdue_by', 0))
+            message_text = f"🔴 <b>СРОЧНО! Просрочено ТО для {model}!</b> 🔴\n\nПерепробег: <b>~{overdue}</b> км.\n\nНеобходимо как можно скорее пройти техническое обслуживание."
+        elif status == 'critical':
+            overdue = int(truck.get('overdue_by', 0))
+            message_text = f"🚨 <b>КРИТИЧЕСКАЯ ПРОСРОЧКА ТО для {model}!</b> 🚨\n\nПерепробег: <b>~{overdue}</b> км.\n\nТребуется незамедленный заезд на сервис."
+
+        if not message_text:
+            continue
+
+        # --- ОБЪЕДИНЯЕМ ВСЕХ ПОЛУЧАТЕЛЕЙ В ОДИН СПИСОК ---
+        all_recipients = set(mechanic_ids + trawl_driver_ids)
+        if status == 'critical':
+            all_recipients.update(admin_ids)
+        # ----------------------------------------------------
+
+        # Рассылаем всем из общего списка
+        for user_id in all_recipients:
+            try:
+                await bot.send_message(user_id, message_text)
+            except Exception as e:
+                logging.warning(f"SCHEDULER: Не удалось отправить уведомление о ТО трала пользователю {user_id}: {e}")
+
+    logging.info(f"SCHEDULER: Уведомления о ТО тралов ({len(trucks_with_issues)} шт.) разосланы.")
 
 def trip_payment_report_job_wrapper():
     """Синхронная обертка для ежедневного обновления отчета по командировочным."""
@@ -198,6 +261,7 @@ def trip_payment_report_job_wrapper():
         update_trip_payment_report()
     except Exception as e:
         logging.error(f"SCHEDULER: Ошибка в задаче обновления отчета по командировочным: {e}", exc_info=True)
+
 
 
 # --- Создание объекта планировщика ---

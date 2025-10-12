@@ -377,16 +377,10 @@ def add_vehicle_to_handbook(data: dict) -> str:
         return "error"
 
 
-# Файл: /google_sheets/sheets_api.py
-
-# ... (импорты и другие функции) ...
-
-# === ПОЛНЫЙ КОД ФУНКЦИИ mark_to_as_done ДЛЯ ЗАМЕНЫ ===
-
 def mark_to_as_done(gos_nomer: str, to_type: str, user_full_name: str, fact_data: dict) -> bool:
     """
-    Отмечает ТО как выполненное и записывает фактический расход в to_history.
-    Работает с числовым форматом to_type (например, "250").
+    Отмечает ТО как выполненное.
+    СБРАСЫВАЕТ наработку до 0 только после ТО-2000, начиная новый цикл.
     """
     spreadsheet = get_spreadsheet()
     if not spreadsheet:
@@ -400,31 +394,38 @@ def mark_to_as_done(gos_nomer: str, to_type: str, user_full_name: str, fact_data
             logging.warning(f"Не найден госномер {gos_nomer} в to_tracker для отметки ТО.")
             return False
 
-        # Карта следующих ТО
-        next_to_map = {
-            "250": "500", "500": "750", "750": "1000", "1000": "1250",
-            "1250": "1500", "1500": "1750", "1750": "2000", "2000": "250"
-        }
-        next_to_target_value = next_to_map.get(str(to_type), "250")
+        # --- НОВАЯ ЛОГИКА С ЦИКЛОМ И СБРОСОМ ---
 
-        # Если это ТО-2000, сбрасываем счетчик наработки
+        # Если было выполнено ТО-2000
         if str(to_type) == "2000":
+            # 1. Сбрасываем текущую наработку в 0
             worksheet_tracker.update_cell(cell.row, 2, 0)  # B: Текущая наработка
-            logging.info(f"Сброшена наработка для {gos_nomer} после ТО-2000.")
+            # 2. Устанавливаем следующее ТО на 250
+            worksheet_tracker.update_cell(cell.row, 3, 250)  # C: Следующее ТО
+            logging.info(f"Для {gos_nomer} выполнен цикл ТО-2000. Наработка сброшена, следующее ТО установлено на 250.")
 
-        # Обновляем ячейку 'Следующее ТО' (колонка C) на новое числовое значение
-        worksheet_tracker.update_cell(cell.row, 3, int(next_to_target_value))
+        # Если было выполнено любое другое ТО
+        else:
+            # Карта следующих ТО
+            next_to_map = {
+                "250": 500, "500": 750, "750": 1000, "1000": 1250,
+                "1250": 1500, "1500": 1750, "1750": 2000
+            }
+            next_to_target_value = next_to_map.get(str(to_type), 250)  # По умолчанию 250, если что-то пойдет не так
 
-        # --- Часть 2: Запись в to_history ---
+            # Обновляем ТОЛЬКО ячейку 'Следующее ТО' (колонка C)
+            worksheet_tracker.update_cell(cell.row, 3, next_to_target_value)
+            logging.info(f"Для {gos_nomer} отмечено ТО-{to_type}. Следующее ТО установлено на {next_to_target_value}.")
+
+        # --- Часть 2: Запись в to_history (остается без изменений) ---
         worksheet_history = spreadsheet.worksheet("to_history")
 
-        # Формируем красивую строку для записи в историю (например, "ТО-250 ч")
         to_type_text_for_history = f"ТО-{to_type} ч"
 
         history_row = [
             datetime.now().strftime('%d.%m.%Y'),
             gos_nomer,
-            to_type_text_for_history,  # <-- Записываем красивый текст
+            to_type_text_for_history,
             user_full_name,
             to_float(fact_data.get('Моторное масло (ДВС)', 0)),
             to_float(fact_data.get('Гидравлическое масло', 0)),
@@ -440,7 +441,7 @@ def mark_to_as_done(gos_nomer: str, to_type: str, user_full_name: str, fact_data
         ]
         worksheet_history.append_row(history_row)
 
-        logging.info(f"ТО ({to_type_text_for_history}) для {gos_nomer} отмечено с фактическим расходом.")
+        logging.info(f"ТО ({to_type_text_for_history}) для {gos_nomer} отмечено и записано в историю.")
         return True
     except Exception as e:
         logging.error(f"Ошибка при отметке ТО для {gos_nomer}: {e}", exc_info=True)
@@ -1552,7 +1553,7 @@ def generate_tech_timesheet(month: int, year: int):
             gos_nomer = record.get('Госномер')
             shift = 'day' if datetime.strptime(record['Дата и время записи'],
                                                '%d.%m.%Y %H:%M:%S').hour < 15 else 'night'
-            hours = to_float(record.get('Часы работы', 0)) + to_float(record.get('Часы ремонта', 0))
+            hours = to_float(record.get('Часы работы', 0))
             if gos_nomer in all_sorted_vehicles and hours > 0:
                 col_offset = all_sorted_vehicles.index(gos_nomer) * 2
                 col_num = 2 + col_offset + (0 if shift == 'day' else 1)

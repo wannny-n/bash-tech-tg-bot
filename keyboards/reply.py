@@ -33,6 +33,21 @@ def get_driver_main_keyboard() -> ReplyKeyboardMarkup:
         resize_keyboard=True
     )
 
+def get_trawl_driver_main_keyboard() -> ReplyKeyboardMarkup:
+    report_button = KeyboardButton(text="📝 Сдать отчет")
+    summary_button = KeyboardButton(text="📊 Итoги за месяц")
+    waybill_button = KeyboardButton(text="📄 Сдать путевой лист")
+    mark_to_button = KeyboardButton(text="✅ Отметить ТО")# <-- НОВАЯ КНОПКА
+
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [report_button, summary_button],
+            [waybill_button, mark_to_button],  # <-- ДОБАВЛЯЕМ
+            [main_menu_button]
+        ],
+        resize_keyboard=True
+    )
+
 def get_mechanic_main_keyboard() -> ReplyKeyboardMarkup:
     check_to_button = KeyboardButton(text="🛠️ Статус ТО")
     mark_to_button = KeyboardButton(text="✅ Отметить ТО")
@@ -67,12 +82,14 @@ def get_manager_main_keyboard() -> ReplyKeyboardMarkup:
 def get_accountant_main_keyboard() -> ReplyKeyboardMarkup:
     add_payment_button = KeyboardButton(text="💸 Внести оплату")
     pay_command=KeyboardButton(text="🧾 Закрыть командировочные")
+    pay_oversized=KeyboardButton(text="💸 Оплатить негабарит")
 
     return ReplyKeyboardMarkup(
         keyboard=[
             [add_payment_button],
             [pay_command],
             [new_contract_button],
+            [pay_oversized],
             [main_menu_button]
             # <-- ДОБАВЛЯЕМ
         ],

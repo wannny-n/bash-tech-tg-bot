@@ -12,10 +12,11 @@ from aiogram.enums import ParseMode
 from aiogram.client.session.aiohttp import AiohttpSession
 from config import BOT_TOKEN
 from db.database import init_db
-from handlers import common, driver, mechanic, manager, accountant, admin, broadcast
+from handlers import common, driver, mechanic, manager, accountant, admin, broadcast, trawl_driver
 from scheduler.tasks import scheduler, scheduled_job_wrapper, morning_summary_job_wrapper, daily_report_job_wrapper, \
     weekly_trip_report_job_wrapper, daily_reminder_job_wrapper, daily_salary_update_job_wrapper, \
-    daily_tech_timesheet_update_job_wrapper, driver_inactivity_check_job_wrapper, trip_payment_report_job_wrapper
+    daily_tech_timesheet_update_job_wrapper, driver_inactivity_check_job_wrapper, trip_payment_report_job_wrapper, \
+    trawl_maintenance_check_job_wrapper
 
 
 async def main() -> None:
@@ -58,6 +59,7 @@ async def main() -> None:
     dp.include_router(accountant.router)
     dp.include_router(admin.router)
     dp.include_router(broadcast.router)
+    dp.include_router(trawl_driver.router)
 
     # Добавляем задачу в планировщик, передавая в нее объект bot
     scheduler.add_job(
@@ -97,7 +99,7 @@ async def main() -> None:
     scheduler.add_job(
         daily_tech_timesheet_update_job_wrapper,
         trigger='interval',
-        hours=1
+        hours=10
     )
 
 
@@ -111,6 +113,14 @@ async def main() -> None:
         trigger='cron',
         hour=3,  # Каждый день в 5 утра по МСК
         minute=0
+    )
+
+    scheduler.add_job(
+        trawl_maintenance_check_job_wrapper,
+        trigger='cron',
+        hour=4,  # Каждый день в 8 утра по МСК
+        minute=50,
+        kwargs={'bot': bot}
     )
 
     scheduler.start()

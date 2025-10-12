@@ -131,4 +131,29 @@ class CorrectHoursState(StatesGroup):
     entering_correct_repair_hours = State()
     confirming_correction = State()
 
-# === КОНЕЦ ВСТАВКИ ===
+
+class TrawlState(StatesGroup):
+    # Состояния для сценария сдачи отчета водителем
+    entering_report_date = State()
+    choosing_shift = State()
+    report_choosing_model = State()
+    report_entering_total_mileage = State()
+    report_entering_oversized_mileage = State()
+    report_entering_city_trips = State()
+    report_entering_double_trips = State()
+    report_entering_loadings = State()
+    report_entering_unloadings = State()
+    report_entering_repair_hours = State()
+    report_confirming = State()
+
+    # Состояния для сценария отметки ТО механиком/админом
+    to_choosing_model = State()
+    to_entering_date = State()
+    to_entering_mileage = State()
+
+# utils/states.py
+
+class CloseOversizedPaymentState(StatesGroup):
+    choosing_period = State()
+    choosing_driver = State()
+    confirming_payment = State()

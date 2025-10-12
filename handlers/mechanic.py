@@ -2,6 +2,7 @@ import logging
 from aiogram import Router, F
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from filters.role_filter import RoleFilter
 from utils.states import MarkTOState
@@ -13,11 +14,12 @@ from handlers.driver import (
     get_vehicle_types_keyboard, VehicleTypeCallback,
     get_vehicles_keyboard, VehicleCallback
 )
+from handlers.trawl_driver import start_trawl_to_scenario
 
 # Создаем роутер, который будет работать для Механика и Админа
 router = Router()
-router.message.filter(RoleFilter(["Механик", "Админ"]))
-router.callback_query.filter(RoleFilter(["Механик", "Админ"]))
+router.message.filter(RoleFilter(["Машинист", "Механик", "Админ"]))
+router.callback_query.filter(RoleFilter(["Машинист", "Механик", "Админ"]))
 
 # Список материалов, по которым будем последовательно задавать вопросы
 MATERIALS_TO_ASK = [
@@ -49,54 +51,149 @@ async def show_to_status(message: Message):
 
 
 # --- Начало диалога отметки ТО ---
+# handlers/mechanic.py
+
+# ... (импорты, убедитесь, что get_user_role импортируется)
+from db.database import get_user_role, is_trawl_driver
+
+
+# ... (код роутера) ...
+
 @router.message(F.text == "✅ Отметить ТО")
 async def start_mark_to(message: Message, state: FSMContext):
     await state.clear()
-    vehicle_types = sheets_api.get_vehicle_types()
-    if not vehicle_types:
-        await message.answer("В справочнике не найдены типы техники.")
+
+    user_id = message.from_user.id
+    # --- ИЗМЕНЕНИЕ ЗДЕСЬ ---
+    user_role = get_user_role(user_id)  # Используем имя функции из вашего файла
+    # ------------------------
+
+    user_is_trawl_driver = is_trawl_driver(user_id)
+
+    if user_role == "Машинист" and user_is_trawl_driver:
+        builder = InlineKeyboardBuilder()
+        builder.button(text="Трал (DAF/Shacman)", callback_data=VehicleTypeCallback(v_type="Трал"))
+        keyboard = builder.as_markup()
+        prompt_text = "Выберите тип техники для отметки ТО:"
+
+    elif user_role == "Машинист" and not user_is_trawl_driver:
+        await message.answer("Эта функция доступна только для водителей тралов, механиков и администраторов.")
         return
 
-    await message.answer(
-        "Выберите тип техники, для которой было выполнено ТО:",
-        reply_markup=get_vehicle_types_keyboard(vehicle_types)
-    )
+    else:  # (user_role in ["Механик", "Админ"])
+        vehicle_types = sheets_api.get_vehicle_types()
+        if not vehicle_types:
+            await message.answer("В справочнике не найдены типы техники.")
+            return
+        keyboard = get_vehicle_types_keyboard(vehicle_types)
+        prompt_text = "Выберите тип техники, для которой было выполнено ТО:"
+
+    await message.answer(prompt_text, reply_markup=keyboard)
     await state.set_state(MarkTOState.choosing_vehicle_type)
 
+
+# ... (остальной код файла остается без изменений)
 
 # --- Шаг 1: Выбор типа техники ---
 @router.callback_query(MarkTOState.choosing_vehicle_type, VehicleTypeCallback.filter())
 async def handle_to_vehicle_type(query: CallbackQuery, callback_data: VehicleTypeCallback, state: FSMContext):
     v_type = callback_data.v_type
-    vehicles = sheets_api.get_vehicles_by_type(v_type)
-    if not vehicles:
-        await query.message.answer("Для этого типа не найдено машин в справочнике.")
-        await state.clear()
-        return
 
-    await query.message.edit_text(
-        f"Выбран тип: <b>{v_type}</b>\n\nТеперь выберите машину:",
-        reply_markup=get_vehicles_keyboard(vehicles)
-    )
-    await state.set_state(MarkTOState.choosing_vehicle)
+    # ЕСЛИ ВЫБРАН ТРАЛ - ВЫЗЫВАЕМ ФУНКЦИЮ ИЗ ДРУГОГО ФАЙЛА
+    if v_type == "Трал":
+        # Передаем управление в trawl_driver.py
+        await start_trawl_to_scenario(query, state)
 
+    # ИНАЧЕ - ПРОДОЛЖАЕМ СТАРЫЙ СЦЕНАРИЙ ДЛЯ СПЕЦТЕХНИКИ
+    else:
+        vehicles = sheets_api.get_vehicles_by_type(v_type)
+        if not vehicles:
+            await query.message.answer("Для этого типа не найдено машин в справочнике.")
+            await state.clear()
+            return
 
+        await query.message.edit_text(
+            f"Выбран тип: <b>{v_type}</b>\n\nТеперь выберите машину:",
+            reply_markup=get_vehicles_keyboard(vehicles)
+        )
+        await state.set_state(MarkTOState.choosing_vehicle)
 # --- Шаг 2: Выбор конкретной машины ---
+# Файл: /handlers/mechanic.py
+
+# ... (импорты и другой код) ...
+
+# Вспомогательная функция для определения предыдущего ТО с учетом ЦИКЛОВ
+def get_previous_to(next_to_value_str: str) -> str:
+    """Определяет предыдущее ТО, корректно обрабатывая цикл в 2000 моточасов."""
+    try:
+        next_to_value = int(next_to_value_str)
+    except (ValueError, TypeError):
+        return "N/A" # Если значение некорректно
+
+    # Базовая карта шагов ТО
+    to_steps = [250, 500, 750, 1000, 1250, 1500, 1750, 2000]
+
+    # Определяем "локальный" шаг внутри цикла 2000 часов
+    local_step = next_to_value % 2000
+    if local_step == 0: # Если это конец цикла (2000, 4000, ...)
+        local_step = 2000
+
+    # Находим индекс текущего шага в базовой карте
+    try:
+        current_index = to_steps.index(local_step)
+    except ValueError:
+        return "N/A" # Нестандартный шаг
+
+    # Если это первый шаг в цикле (250), то предыдущий - это конец прошлого цикла (0, 2000, 4000...)
+    if current_index == 0:
+        previous_to_value = next_to_value - 250
+    # Для всех остальных шагов
+    else:
+        previous_local_step = to_steps[current_index - 1]
+        previous_to_value = (next_to_value - local_step) + previous_local_step
+
+    return str(previous_to_value)
+
+
+# --- Шаг 2: Выбор конкретной машины (ЗАМЕНИТЬ НА ЭТУ ВЕРСИЮ) ---
 @router.callback_query(MarkTOState.choosing_vehicle, VehicleCallback.filter())
 async def handle_to_vehicle_choice(query: CallbackQuery, callback_data: VehicleCallback, state: FSMContext):
     gos_nomer = callback_data.gos_nomer
     await state.update_data(gos_nomer=gos_nomer)
-    await query.message.edit_text(f"Выбрана техника: <b>{gos_nomer}</b>\n\nТеперь выберите тип проведенного ТО:")
+
+    # --- БЛОК ПОЛУЧЕНИЯ СВОДКИ ---
+    info_text = ""
+    try:
+        spreadsheet = sheets_api.get_spreadsheet()
+        if spreadsheet:
+            worksheet_tracker = spreadsheet.worksheet("to_tracker")
+            cell = worksheet_tracker.find(gos_nomer, in_column=1)
+            if cell:
+                row_data = worksheet_tracker.row_values(cell.row)
+                current_hours = row_data[1]
+                next_to = row_data[2]
+                status = row_data[4]
+
+                previous_to = get_previous_to(next_to)
+
+                info_text = (
+                    f"\n<b>Сводка по технике:</b>\n"
+                    f"  - Текущая наработка: <b>{current_hours} ч.</b>\n"
+                    f"  - Предыдущее ТО было на: <b>{previous_to} ч.</b>\n"
+                    f"  - Следующее плановое ТО: <b>{next_to} ч.</b>\n"
+                )
+                if status and status != "ОК":
+                    info_text += f"  - <b>Текущий статус: {status}</b> 🚨\n"
+
+    except Exception as e:
+        logging.warning(f"Не удалось получить сводку по ТО для {gos_nomer}: {e}")
+    # --- КОНЕЦ БЛОКА ---
+
+    message_text = f"Выбрана техника: <b>{gos_nomer}</b>\n{info_text}\nТеперь выберите тип проведенного ТО:"
+
+    await query.message.edit_text(message_text)
     await query.message.edit_reply_markup(reply_markup=get_to_types_keyboard())
     await state.set_state(MarkTOState.choosing_to_type)
-
-
-# Файл: /handlers/mechanic.py
-
-# ... (импорты и другие хендлеры) ...
-
-# === ПОЛНЫЙ КОД ХЕНДЛЕРА handle_to_type ДЛЯ ЗАМЕНЫ ===
-
 @router.callback_query(MarkTOState.choosing_to_type, SelectTOType.filter())
 async def handle_to_type(query: CallbackQuery, callback_data: SelectTOType, state: FSMContext):
     to_type_value = callback_data.to_type  # Получаем строковое значение, например "250"
@@ -163,6 +260,11 @@ async def handle_fact_data(message: Message, state: FSMContext):
 
 
 # --- Финальный шаг: ввод комментария и сохранение ---
+# Файл: /handlers/mechanic.py
+
+# ... (импорты и другие хендлеры до этого) ...
+
+# --- Финальный шаг: ввод комментария и сохранение (ЗАМЕНИТЬ НА ЭТУ ВЕРСИЮ) ---
 @router.message(MarkTOState.entering_comment)
 async def handle_comment_and_finish(message: Message, state: FSMContext):
     comment = message.text
@@ -182,16 +284,37 @@ async def handle_comment_and_finish(message: Message, state: FSMContext):
     await state.clear()
 
     if success:
+        # Получаем обновленный список машин с проблемами
         vehicles_with_issues = sheets_api.get_vehicles_for_to()
+
         summary_text = (
-            f"ТО на <b>{gos_nomer}</b> зафиксировано. Спасибо!\n\n"
+            f"✅ ТО на <b>{gos_nomer}</b> зафиксировано. Спасибо!\n\n"
             f"<b>Текущая ситуация по цеху:</b>\n"
         )
+
         if not vehicles_with_issues:
-            summary_text += "✅ Машин с проблемами по ТО нет."
+            summary_text += "👍 Отлично! Машин с проблемами по ТО нет."
         else:
-            on_repair_count = len(vehicles_with_issues)
-            summary_text += f"  - Машин с проблемами по ТО: <b>{on_repair_count}</b> шт.\n"
+            # --- НАЧАЛО ИЗМЕНЕНИЙ ---
+            summary_text += "👇 <b>Техника, требующая внимания:</b>\n"
+
+            problem_lines = []
+            for vehicle in vehicles_with_issues:
+                v_gos_nomer = vehicle.get('gos_nomer')
+                # Безопасно преобразуем часы в число
+                hours_left = sheets_api.to_float(vehicle.get('hours_left'))
+
+                if hours_left < 0:
+                    # abs() убирает минус для красивого вывода
+                    line = f"  🚨 <b>{v_gos_nomer}</b> - ПРОСРОЧКА на {abs(hours_left):g} ч."
+                else:
+                    line = f"  ⚠️ <b>{v_gos_nomer}</b> - осталось {hours_left:g} ч."
+                problem_lines.append(line)
+
+            # Соединяем все строки в один текст
+            summary_text += "\n".join(problem_lines)
+            # --- КОНЕЦ ИЗМЕНЕНИЙ ---
+
         await message.answer(summary_text)
     else:
         await message.answer("❗️ Произошла ошибка при сохранении данных.")

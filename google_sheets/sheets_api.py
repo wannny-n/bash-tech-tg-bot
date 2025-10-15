@@ -2349,3 +2349,88 @@ def mark_trip_payment_as_paid(row_num: int) -> bool:
     except Exception as e:
         logging.error(f"Ошибка при установке статуса 'Оплачен' для строки {row_num}: {e}", exc_info=True)
         return False
+
+
+# Файл: /google_sheets/sheets_api.py
+# ... (в самый конец файла, после всех существующих функций) ...
+
+def recalculate_all_raw_data():
+    """
+    ПОЛНОСТЬЮ ПЕРЕСЧИТЫВАЕТ столбцы 'Контрагент' (I) и 'Сумма реализации' (J)
+    во всем листе 'raw_data' на основе актуальной логики из 'contragents_details'.
+    """
+    # ... (здесь полный код функции recalculate_all_raw_data из нашего предыдущего ответа) ...
+    # Убедитесь, что здесь находится именно версия 3.0, которая правильно
+    # обрабатывает последний день контракта (с проверкой <=)
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet:
+        logging.critical("Плановый пересчет невозможен: нет подключения к Google Sheets.")
+        return False
+
+    logging.info("--- Запуск планового полного пересчета 'raw_data' ---")
+
+    try:
+        raw_data_sheet = spreadsheet.worksheet("raw_data")
+        contragents_sheet = spreadsheet.worksheet("contragents_details")
+
+        all_raw_records = raw_data_sheet.get_all_records()
+        all_contracts = contragents_sheet.get_all_records()
+
+        if not all_raw_records:
+            logging.warning("Плановый пересчет: лист 'raw_data' пуст.")
+            return True
+
+        processed_contracts = []
+        for contract in all_contracts:
+            try:
+                start_date = datetime.strptime(contract.get('Дата начала'), '%d.%m.%Y')
+                end_date_str = contract.get('Дата завершения')
+                end_date = datetime.strptime(end_date_str, '%d.%m.%Y') if end_date_str else datetime.max
+                contract['start_date_obj'] = start_date
+                contract['end_date_obj'] = end_date
+                processed_contracts.append(contract)
+            except (ValueError, TypeError):
+                continue
+
+        batch_updates = []
+
+        for row_num, record in enumerate(all_raw_records, start=2):
+            try:
+                gos_nomer = record.get('Госномер')
+                if not gos_nomer: continue
+                report_date_obj = datetime.strptime(record.get('Дата и время записи').split(' ')[0], '%d.%m.%Y')
+                work_hours = to_float(record.get('Часы работы', 0))
+
+                correct_contragent_name = "Нет контрагента"
+                correct_realization_sum = 0.0
+
+                for contract in processed_contracts:
+                    if (contract.get('Госномер') == gos_nomer and
+                            contract['start_date_obj'].date() <= report_date_obj.date() <= contract[
+                                'end_date_obj'].date()):
+                        correct_contragent_name = contract.get('Контрагент')
+                        rate = to_float(contract.get('Ставка часа'))
+                        correct_realization_sum = work_hours * rate
+
+                batch_updates.append({
+                    'range': f'I{row_num}:J{row_num}',
+                    'values': [[correct_contragent_name, correct_realization_sum]]
+                })
+
+            except (ValueError, TypeError):
+                logging.warning(
+                    f"Плановый пересчет: пропущена строка {row_num} в raw_data из-за неверного формата даты.")
+                continue
+
+        if not batch_updates:
+            logging.info("Плановый пересчет завершен, обновления не потребовались.")
+            return True
+
+        raw_data_sheet.batch_update(batch_updates, value_input_option='USER_ENTERED')
+
+        logging.info(f"Плановый полный пересчет 'raw_data' успешно завершен. Обновлено {len(batch_updates)} строк.")
+        return True
+
+    except Exception as e:
+        logging.critical(f"Критическая ошибка при плановом полном пересчете 'raw_data': {e}", exc_info=True)
+        return False

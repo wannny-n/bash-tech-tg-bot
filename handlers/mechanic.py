@@ -3,6 +3,7 @@ from aiogram import Router, F
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram import html
 
 from filters.role_filter import RoleFilter
 from utils.states import MarkTOState
@@ -156,25 +157,38 @@ def get_previous_to(next_to_value_str: str) -> str:
 
 
 # --- Шаг 2: Выбор конкретной машины (ЗАМЕНИТЬ НА ЭТУ ВЕРСИЮ) ---
+# handlers/mechanic.py
+
+# ... (импорты и другой код до этой функции)
+
+
 @router.callback_query(MarkTOState.choosing_vehicle, VehicleCallback.filter())
 async def handle_to_vehicle_choice(query: CallbackQuery, callback_data: VehicleCallback, state: FSMContext):
     gos_nomer = callback_data.gos_nomer
     await state.update_data(gos_nomer=gos_nomer)
 
-    # --- БЛОК ПОЛУЧЕНИЯ СВОДКИ ---
+    # --- ИСПРАВЛЕННЫЙ БЛОК ПОЛУЧЕНИЯ СВОДКИ (ДЛЯ GSPREAD) ---
     info_text = ""
     try:
+        # 1. Получаем объект таблицы через вашу функцию
         spreadsheet = sheets_api.get_spreadsheet()
         if spreadsheet:
             worksheet_tracker = spreadsheet.worksheet("to_tracker")
+
+            # 2. Ищем нужную ячейку с госномером в первом столбце
             cell = worksheet_tracker.find(gos_nomer, in_column=1)
+
             if cell:
+                # 3. Получаем всю строку, где найдена ячейка
                 row_data = worksheet_tracker.row_values(cell.row)
-                current_hours = row_data[1]
-                next_to = row_data[2]
-                status = row_data[4]
+
+                # Извлекаем данные по индексам (A=0, B=1, C=2, D=3, E=4)
+                current_hours = row_data[1] if len(row_data) > 1 else 'N/A'
+                next_to = row_data[2] if len(row_data) > 2 else 'N/A'
+                status = row_data[4] if len(row_data) > 4 else 'N/A'
 
                 previous_to = get_previous_to(next_to)
+                safe_status = html.quote(status)  # Экранируем HTML символы
 
                 info_text = (
                     f"\n<b>Сводка по технике:</b>\n"
@@ -183,17 +197,19 @@ async def handle_to_vehicle_choice(query: CallbackQuery, callback_data: VehicleC
                     f"  - Следующее плановое ТО: <b>{next_to} ч.</b>\n"
                 )
                 if status and status != "ОК":
-                    info_text += f"  - <b>Текущий статус: {status}</b> 🚨\n"
+                    info_text += f"  - <b>Текущий статус: {safe_status}</b> 🚨\n"
 
     except Exception as e:
         logging.warning(f"Не удалось получить сводку по ТО для {gos_nomer}: {e}")
-    # --- КОНЕЦ БЛОКА ---
+    # --- КОНЕЦ ИСПРАВЛЕННОГО БЛОКА ---
 
     message_text = f"Выбрана техника: <b>{gos_nomer}</b>\n{info_text}\nТеперь выберите тип проведенного ТО:"
 
     await query.message.edit_text(message_text)
     await query.message.edit_reply_markup(reply_markup=get_to_types_keyboard())
+
     await state.set_state(MarkTOState.choosing_to_type)
+
 @router.callback_query(MarkTOState.choosing_to_type, SelectTOType.filter())
 async def handle_to_type(query: CallbackQuery, callback_data: SelectTOType, state: FSMContext):
     to_type_value = callback_data.to_type  # Получаем строковое значение, например "250"

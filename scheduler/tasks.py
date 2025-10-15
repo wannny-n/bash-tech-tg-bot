@@ -16,7 +16,7 @@ from google_sheets.sheets_api import (
     generate_salary_report,
     generate_tech_timesheet,
     generate_line_report,  # <-- НАШ НОВЫЙ ОТЧЕТ
-    check_driver_inactivity, update_trip_payment_report
+    check_driver_inactivity, update_trip_payment_report, recalculate_all_raw_data
 )
 from db.database import get_user_ids_by_role, get_user_by_phone
 from keyboards.inline import get_driver_availability_keyboard
@@ -263,6 +263,15 @@ def trip_payment_report_job_wrapper():
         logging.error(f"SCHEDULER: Ошибка в задаче обновления отчета по командировочным: {e}", exc_info=True)
 
 
+async def full_recalculation_job_wrapper():
+    """Обертка для запуска полного пересчета raw_data."""
+    logging.info("--- [Scheduler] Запуск планового полного пересчета raw_data (каждые 48 часов) ---")
+    try:
+        # APScheduler сам выполнит синхронную функцию в отдельном потоке
+        recalculate_all_raw_data()
+        logging.info("--- [Scheduler] Плановый пересчет raw_data успешно завершен ---")
+    except Exception as e:
+        logging.error(f"Критическая ошибка во время планового пересчета raw_data: {e}", exc_info=True)
 
 # --- Создание объекта планировщика ---
 scheduler = AsyncIOScheduler(timezone="Europe/Moscow")

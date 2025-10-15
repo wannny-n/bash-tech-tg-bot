@@ -96,13 +96,7 @@ def normalize_phone(phone: str) -> str:
 # === БЛОК 2: Функции для Машиниста ===
 
 # Файл: /google_sheets/sheets_api.py
-
-# Файл: /google_sheets/sheets_api.py
-
-# Файл: /google_sheets/sheets_api.py
-
-# Файл: /google_sheets/sheets_api.py
-# ЗАМЕНИТЬ СТАРУЮ ФУНКЦИЮ add_raw_data_row НА ЭТУ
+# ЗАМЕНИТЕ ВСЮ ФУНКЦИЮ add_raw_data_row НА ЭТОТ КОД
 
 def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: datetime | None = None,
                      shift: str | None = None) -> bool:
@@ -110,6 +104,7 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
     Добавляет или ОБНОВЛЯЕТ строку в raw_data.
     Если запись за этот день, на этой технике и в эту смену уже существует,
     старая запись удаляется, а новая добавляется.
+    Использует ИСПРАВЛЕННУЮ логику поиска активного контракта.
     """
     spreadsheet = get_spreadsheet()
     if not spreadsheet:
@@ -118,7 +113,7 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
     try:
         worksheet_raw = spreadsheet.worksheet("raw_data")
 
-        # --- БЛОК ПОИСКА И УДАЛЕНИЯ ДУБЛИКАТА ---
+        # --- БЛОК ПОИСКА И УДАЛЕНИЯ ДУБЛИКАТА (остается без изменений) ---
         all_records = worksheet_raw.get_all_records()
         row_to_delete = -1
 
@@ -126,24 +121,19 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
         report_date_str = report_date_obj.strftime('%d.%m.%Y')
         gos_nomer_to_check = report_data.get('gos_nomer')
 
-        # Идем по таблице с конца, чтобы найти самый свежий дубликат
         for i in range(len(all_records) - 1, -1, -1):
             record = all_records[i]
             try:
                 record_date = datetime.strptime(record.get('Дата и время записи').split(' ')[0], '%d.%m.%Y')
                 record_phone = normalize_phone(record.get('Телефон машиниста'))
                 record_gos_nomer = record.get('Госномер')
-
-                # Определяем смену записи из таблицы (до 15:00 - день, после - ночь)
                 record_hour = datetime.strptime(record.get('Дата и время записи'), '%d.%m.%Y %H:%M:%S').hour
                 record_shift = 'day' if record_hour < 15 else 'night'
 
-                # Ключевое условие для поиска дубликата
                 if (record_phone == normalize_phone(user_phone) and
                         record_date.strftime('%d.%m.%Y') == report_date_str and
                         record_gos_nomer == gos_nomer_to_check and
                         record_shift == shift):
-                    # +2, т.к. get_all_records() не считает шапку, а нумерация gspread с 1
                     row_to_delete = i + 2
                     logging.info(f"Найден дубликат отчета в строке {row_to_delete}. Он будет перезаписан.")
                     break
@@ -154,34 +144,55 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
             worksheet_raw.delete_rows(row_to_delete)
         # --- КОНЕЦ БЛОКА ---
 
-        # --- Старая логика добавления (остается без изменений) ---
+
+        # === КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ ЛОГИКИ ПОИСКА КОНТРАГЕНТА ===
         worksheet_contragents = spreadsheet.worksheet("contragents_details")
         all_contracts = worksheet_contragents.get_all_records()
+        
+        # Определяем время для отчета
         shift_hour = 10 if shift == 'day' else 20
         final_datetime = report_date_obj.replace(hour=shift_hour, minute=0, second=0, microsecond=0)
         report_timestamp_str = final_datetime.strftime('%d.%m.%Y %H:%M:%S')
         work_hours = to_float(report_data.get('work_hours', 0))
 
+        # Устанавливаем значения по умолчанию
         contragent_name = "Нет контрагента"
         realization_sum = 0
+
         if gos_nomer_to_check:
+            # Проходим по ВСЕМ контрактам без 'break'. 
+            # Последний найденный активный контракт будет итоговым.
+            # Это решает проблему, если в таблице есть дубли или старые записи неверно помечены.
             for contract in all_contracts:
                 if contract.get('Госномер') == gos_nomer_to_check:
-                    is_active = False
                     try:
+                        # Преобразуем даты, делая сравнение более надежным
                         start_date = datetime.strptime(contract.get('Дата начала'), '%d.%m.%Y')
                         end_date_str = contract.get('Дата завершения')
+                        
+                        # Если дата завершения есть, берем ее. Если нет - считаем контракт "бесконечным".
                         end_date = datetime.strptime(end_date_str, '%d.%m.%Y') if end_date_str else datetime.max
-                        if start_date <= report_date_obj < end_date and contract.get('Статус') == 'В работе':
-                            is_active = True
-                    except (ValueError, TypeError):
-                        pass  # is_active останется False
-                    if is_active:
-                        contragent_name = contract.get('Контрагент')
-                        rate = to_float(contract.get('Ставка часа'))
-                        realization_sum = work_hours * rate
-                        break
 
+                        # САМАЯ ВАЖНАЯ ПРОВЕРКА:
+                        # 1. Статус должен быть "В работе".
+                        # 2. Дата отчета должна быть НЕ РАНЬШЕ даты начала.
+                        # 3. Дата отчета должна быть СТРОГО МЕНЬШЕ даты завершения.
+                        #    Используем .date() для корректного сравнения дней без учета времени.
+                        if (contract.get('Статус') == 'В работе' and
+                                start_date.date() <= report_date_obj.date() < end_date.date()):
+                            
+                            # Если нашли активный контракт, обновляем данные.
+                            # Если позже найдется еще один (например, более новый), он перезапишет эти.
+                            contragent_name = contract.get('Контрагент')
+                            rate = to_float(contract.get('Ставка часа'))
+                            realization_sum = work_hours * rate
+                            
+                    except (ValueError, TypeError):
+                        # Просто пропускаем строки с некорректным форматом дат
+                        continue
+        # === КОНЕЦ ИСПРАВЛЕННОЙ ЛОГИКИ ===
+
+        # --- Логика добавления строки (остается без изменений) ---
         row_to_insert = [
             report_timestamp_str, user_phone, report_data.get('day_type', ''),
             gos_nomer_to_check, to_float(report_data.get('repair_hours', 0)),
@@ -191,13 +202,12 @@ def add_raw_data_row(user_phone: str, report_data: dict, report_date_obj: dateti
         ]
 
         worksheet_raw.append_row(row_to_insert, value_input_option='USER_ENTERED')
-        logging.info(f"Данные для {user_phone} успешно записаны в raw_data.")
+        logging.info(f"Данные для {user_phone} успешно записаны в raw_data. Контрагент: {contragent_name}, Сумма: {realization_sum}")
         return True
 
     except Exception as e:
         logging.error(f"Произошла ошибка при записи в лист 'raw_data': {e}", exc_info=True)
         return False
-
 
 def get_driver_monthly_summary(user_phone: str) -> dict | None:
     """

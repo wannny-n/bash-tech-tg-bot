@@ -122,6 +122,12 @@ async def main() -> None:
         minute=50,
         kwargs={'bot': bot}
     )
+    scheduler.add_job(
+        full_recalculation_job_wrapper,
+        trigger='interval',
+        hours=48,
+        id='full_raw_data_recalculation'  # Даем задаче уникальный ID
+    )
 
     scheduler.start()
     logging.info("Планировщик задач запущен.")

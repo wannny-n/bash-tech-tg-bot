@@ -157,3 +157,6 @@ class CloseOversizedPaymentState(StatesGroup):
     choosing_period = State()
     choosing_driver = State()
     confirming_payment = State()
+
+class RejectWaybillState(StatesGroup):
+    entering_reason = State()

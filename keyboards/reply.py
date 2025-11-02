@@ -82,13 +82,17 @@ def get_manager_main_keyboard() -> ReplyKeyboardMarkup:
 def get_accountant_main_keyboard() -> ReplyKeyboardMarkup:
     add_payment_button = KeyboardButton(text="💸 Внести оплату")
     pay_command=KeyboardButton(text="🧾 Закрыть командировочные")
-    pay_oversized=KeyboardButton(text="💸 Оплатить негабарит")
+    pay_oversized = KeyboardButton(text="💸 Оплатить негабарит")
+    edit_contract_button = KeyboardButton(text="✏️ Изменить договор")
+    correct_hours_button = KeyboardButton(text="🔧 Скорректировать часы")
 
     return ReplyKeyboardMarkup(
         keyboard=[
             [add_payment_button],
             [pay_command],
             [new_contract_button],
+            [correct_hours_button],
+            [edit_contract_button],
             [pay_oversized],
             [main_menu_button]
             # <-- ДОБАВЛЯЕМ

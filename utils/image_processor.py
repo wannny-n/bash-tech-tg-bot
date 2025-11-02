@@ -73,6 +73,12 @@ def find_and_straighten_opencv(image: np.ndarray, filename_prefix: str) -> np.nd
     logger.info("Попытка выпрямления через OpenCV (метод 'Хирург')...")
     original_image = image.copy()
 
+    # --- НОВОЕ: Получаем размеры исходного изображения ---
+    (h, w) = original_image.shape[:2]
+    total_image_area = h * w
+    min_contour_area = total_image_area * 0.35  # Минимально допустимая площадь контура (35%)
+    # ---------------------------------------------------
+
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     (_, max_val, _, _) = cv2.minMaxLoc(blurred)
@@ -84,9 +90,22 @@ def find_and_straighten_opencv(image: np.ndarray, filename_prefix: str) -> np.nd
         _, thresh = cv2.threshold(blurred, threshold_value, 255, cv2.THRESH_BINARY)
 
         contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours: continue
+        if not contours:
+            logger.debug("На этой планке контуры не найдены.")
+            continue
 
+        # Находим самый большой контур по площади
         doc_contour = max(contours, key=cv2.contourArea)
+
+        # --- НОВОЕ: Проверка на минимальную площадь контура ---
+        contour_area = cv2.contourArea(doc_contour)
+        area_percentage = (contour_area / total_image_area) * 100
+        logger.debug(f"Найден контур площадью {contour_area:.0f} пикселей ({area_percentage:.1f}% от изображения).")
+
+        if contour_area < min_contour_area:
+            logger.info(f"Контур слишком маленький ({area_percentage:.1f}% < 35%). Пропускаем.")
+            continue  # Переходим к следующей итерации (следующей планке)
+        # -------------------------------------------------------
 
         for epsilon_percent in EPSILON_RANGE:
             approx = cv2.approxPolyDP(doc_contour, epsilon_percent * cv2.arcLength(doc_contour, True), True)
@@ -95,7 +114,9 @@ def find_and_straighten_opencv(image: np.ndarray, filename_prefix: str) -> np.nd
                 points = approx.reshape(-1, 2)
 
                 cosines = [angle_cos(points[i], points[(i + 1) % 4], points[(i + 2) % 4]) for i in range(4)]
-                if max(cosines) >= MAX_ANGLE_COSINE: continue
+                if max(cosines) >= MAX_ANGLE_COSINE:
+                    logger.debug(f"Отброшен 4-угольник с плохим углом (косинус > {MAX_ANGLE_COSINE}).")
+                    continue
 
                 # --- ЗАПУСК "ХИРУРГА" ---
                 current_points = points
@@ -142,7 +163,6 @@ def find_and_straighten_opencv(image: np.ndarray, filename_prefix: str) -> np.nd
 
     logger.error("Перебрали все планки, эпсилоны и уменьшения, но не нашли идеальный 4-угольник.")
     return None
-
 
 def process_image(input_path: str, output_path: str) -> str:
     """

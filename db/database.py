@@ -119,41 +119,40 @@ def normalize_phone(phone: str) -> str:
 
 def get_users_by_role(role_name: str) -> list:
     """Возвращает всех пользователей с указанной ролью."""
-    conn = sqlite3.connect('users.db')
-    cursor = conn.cursor()
+    # Используем правильный путь и контекстный менеджер
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
 
-    # Загружаем роли из JSON-файла
-    try:
-        with open('roles.json', 'r', encoding='utf-8') as f:
-            roles_data = json.load(f)
-    except FileNotFoundError:
-        roles_data = {}
+        # Загружаем роли из JSON-файла
+        try:
+            with open('roles.json', 'r', encoding='utf-8') as f:
+                roles_data = json.load(f)
+        except FileNotFoundError:
+            roles_data = {}
 
-    # Находим все телефоны для нужной роли
-    target_phones = []
-    # Особый случай для Машинистов (у них нет записи в roles.json)
-    if role_name == "Машинист":
-        all_phones_with_roles = set(roles_data.keys())
-        cursor.execute("SELECT phone FROM users")
-        all_users_phones = {row[0] for row in cursor.fetchall()}
-        target_phones = list(all_users_phones - all_phones_with_roles)
-    else:
-        target_phones = [phone for phone, role in roles_data.items() if role == role_name]
+        # Находим все телефоны для нужной роли
+        target_phones = []
+        if role_name == "Машинист":
+            all_phones_with_roles = set(roles_data.keys())
+            # Здесь в запросе к БД была логическая ошибка: вы использовали "phone",
+            # а в таблице users колонка называется "phone_number". Исправим это.
+            cursor.execute("SELECT phone_number FROM users")
+            all_users_phones = {row[0] for row in cursor.fetchall()}
+            target_phones = list(all_users_phones - all_phones_with_roles)
+        else:
+            target_phones = [phone for phone, role in roles_data.items() if role == role_name]
 
-    if not target_phones:
-        conn.close()
-        return []
+        if not target_phones:
+            return []
 
-    # Формируем запрос для получения ID пользователей по списку телефонов
-    placeholders = ', '.join(['?'] * len(target_phones))
-    query = f"SELECT id, phone, name, username FROM users WHERE phone IN ({placeholders})"
-    cursor.execute(query, target_phones)
-    users = cursor.fetchall()
+        # Также исправим названия колонок в запросе на те, что есть в таблице users
+        # (id -> user_id, phone -> phone_number, name -> full_name, username отсутствует)
+        placeholders = ', '.join(['?'] * len(target_phones))
+        query = f"SELECT user_id, phone_number, full_name, role FROM users WHERE phone_number IN ({placeholders})"
+        cursor.execute(query, target_phones)
+        users = cursor.fetchall()
 
-    conn.close()
-    return users
-
-
+        return users
 
 # db/database.py
 

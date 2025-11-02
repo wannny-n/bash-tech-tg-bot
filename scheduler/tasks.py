@@ -14,9 +14,11 @@ from google_sheets.sheets_api import (
     generate_weekly_trip_report,
     check_long_downtime,
     generate_salary_report,
+    generate_salary_report_v3,
     generate_tech_timesheet,
     generate_line_report,  # <-- НАШ НОВЫЙ ОТЧЕТ
-    check_driver_inactivity, update_trip_payment_report, recalculate_all_raw_data
+    check_driver_inactivity, update_trip_payment_report, recalculate_all_raw_data, generate_tech_condition_timesheet,
+    generate_repair_timesheet
 )
 from db.database import get_user_ids_by_role, get_user_by_phone
 from keyboards.inline import get_driver_availability_keyboard
@@ -138,18 +140,27 @@ async def daily_reminder_job_wrapper(bot: Bot):
 def daily_salary_update_job_wrapper():
     logging.info("Плановая задача: ежедневное обновление табеля ЗП.")
     now = datetime.now()
-    generate_salary_report(now.month, now.year)
+    generate_salary_report_v3(now.month, now.year)
     logging.info("Задача ежедневного обновления табеля ЗП завершена.")
 
 
-# --- ЗАДАЧА 7: Ежедневное обновление табеля техники ---
 def daily_tech_timesheet_update_job_wrapper():
     logging.info("Плановая задача: ежедневное обновление табеля техники.")
     now = datetime.now()
     generate_tech_timesheet(now.month, now.year)
     logging.info("Задача ежедневного обновления табеля техники завершена.")
 
+def test_ocenka_table():
+    logging.info("Плановая задача обновление табеля состояния")
+    now = datetime.now()
+    generate_tech_condition_timesheet(now.month, now.year)
+    logging.info("конец")
 
+def test_remont_table():
+    logging.info("Плановая задача обновление табеля ремонта и простоя")
+    now = datetime.now()
+    generate_repair_timesheet(now.month, now.year)
+    logging.info("конец")
 # --- ЗАДАЧА 8: Проверка простоя машинистов ---
 async def driver_inactivity_check_job_wrapper(bot: Bot):
     logging.info("Плановая задача: проверка простоя машинистов.")

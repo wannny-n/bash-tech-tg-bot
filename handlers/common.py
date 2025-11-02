@@ -1,6 +1,7 @@
 import logging
 import json
 from aiogram import Router, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery, ReplyKeyboardRemove
@@ -175,35 +176,65 @@ async def handle_new_driver_fio(message: Message, state: FSMContext):
 
 
 # === БЛОК 3: ОБРАБОТКА ОТВЕТОВ НА ЗАПРОСЫ (ДЛЯ МАШИНИСТОВ) ===
+# Файл: handlers/common.py
+
+# ... (импорты и роутер)
 
 @router.callback_query(DriverAvailabilityCallback.filter())
 async def handle_driver_availability(query: CallbackQuery, callback_data: DriverAvailabilityCallback):
-    """Обрабатывает ответ машиниста о готовности к работе."""
-    is_ready = callback_data.is_ready == "yes"
+    """Обрабатывает ответ машиниста о готовности к работе с защитой от двойных нажатий."""
+    try:
+        is_ready = callback_data.is_ready == "yes"
 
-    user_phone = get_user_phone_by_id(query.from_user.id)
-    if user_phone:
-        sheets_api.update_driver_availability(user_phone, is_ready)
+        # --- Эта логика остается без изменений ---
+        user_phone = get_user_phone_by_id(query.from_user.id)
+        if user_phone:
+            # Обновляем статус в таблице
+            sheets_api.update_driver_availability(user_phone, is_ready)
 
-    if is_ready:
-        await query.message.edit_text("Отлично! Ваш статус обновлен на 'Готов к работе'. Руководство уведомлено.")
-    else:
-        await query.message.edit_text("Понятно. Ваш статус обновлен. Как будете готовы — сообщите главному механику.")
+        # === НАЧАЛО ИЗМЕНЕНИЙ ===
 
-    # Уведомляем руководство об ответе
-    admin_ids = get_user_ids_by_role('Админ')
-    mechanic_ids = get_user_ids_by_role('Механик')
-    recipients = set(admin_ids + mechanic_ids)
-
-    answer_text = "✅ Готов к работе" if is_ready else "❌ Пока не готов"
-    notification_text = (f"<b>🔔 Ответ от машиниста:</b>\n\n"
-                         f"<b>{query.from_user.full_name}</b> ({user_phone})\n"
-                         f"на запрос о готовности ответил: <b>{answer_text}</b>")
-
-    for user_id in recipients:
+        # 1. Оборачиваем весь блок if/else, который редактирует сообщение, в try...except
         try:
-            await query.bot.send_message(user_id, notification_text)
-        except Exception:
-            pass
+            if is_ready:
+                await query.message.edit_text("Отлично! Ваш статус обновлен на 'Готов к работе'. Руководство уведомлено.")
+            else:
+                await query.message.edit_text("Понятно. Ваш статус обновлен. Как будете готовы — сообщите главному механику.")
 
-    await query.answer()
+        except TelegramBadRequest as e:
+            # 2. Ловим ошибку и проверяем ее текст.
+            # Если это ошибка "сообщение не изменено", просто игнорируем ее.
+            if "message is not modified" in str(e):
+                logging.info("Ignoring 'message is not modified' error, likely a double-click.")
+                pass
+            else:
+                # Если это какая-то другая ошибка BadRequest, ее стоит залогировать
+                logging.error(f"An unexpected TelegramBadRequest occurred: {e}")
+
+        # === КОНЕЦ ИЗМЕНЕНИЙ ===
+
+        # --- Логика уведомления руководства остается без изменений ---
+        admin_ids = get_user_ids_by_role('Админ')
+        mechanic_ids = get_user_ids_by_role('Механик')
+        recipients = set(admin_ids + mechanic_ids)
+
+        answer_text = "✅ Готов к работе" if is_ready else "❌ Пока не готов"
+        notification_text = (f"<b>🔔 Ответ от машиниста:</b>\n\n"
+                             f"<b>{query.from_user.full_name}</b> ({user_phone})\n"
+                             f"на запрос о готовности ответил: <b>{answer_text}</b>")
+
+        for user_id in recipients:
+            try:
+                await query.bot.send_message(user_id, notification_text)
+            except Exception as e:
+                # Логируем ошибку отправки, но не останавливаем процесс
+                logging.warning(f"Failed to send availability notification to user {user_id}: {e}")
+
+    except Exception as e:
+        # Общий обработчик на случай других, более серьезных ошибок
+        logging.error(f"An error occurred in handle_driver_availability: {e}", exc_info=True)
+        # Сообщаем пользователю, что что-то пошло не так
+        await query.answer("Произошла ошибка, попробуйте еще раз", show_alert=True)
+    finally:
+        # 3. Отвечаем на callback в любом случае, чтобы убрать "часики" с кнопки
+        await query.answer()

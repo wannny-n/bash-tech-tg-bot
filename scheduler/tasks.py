@@ -5,6 +5,8 @@ import asyncio
 from datetime import datetime, timedelta
 from aiogram import Bot
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from dateutil.relativedelta import relativedelta
+
 from google_sheets.trawl_sheets_api import check_trawl_maintenance_status # <-- ДОБАВИТЬ
 # Импортируем ВСЕ нужные нам функции из sheets_api
 from google_sheets.sheets_api import (
@@ -18,7 +20,7 @@ from google_sheets.sheets_api import (
     generate_tech_timesheet,
     generate_line_report,  # <-- НАШ НОВЫЙ ОТЧЕТ
     check_driver_inactivity, update_trip_payment_report, recalculate_all_raw_data, generate_tech_condition_timesheet,
-    generate_repair_timesheet
+    generate_repair_timesheet, generate_fuel_timesheet
 )
 from db.database import get_user_ids_by_role, get_user_by_phone
 from keyboards.inline import get_driver_availability_keyboard
@@ -136,6 +138,52 @@ async def daily_reminder_job_wrapper(bot: Bot):
     logging.info(f"Напоминания отправлены {sent_count} из {len(driver_ids)} машинистов.")
 
 
+async def update_all_monthly_reports():
+    """
+    Ежедневно обновляет все месячные отчеты (ЗП, ремонты, состояние)
+    за текущий, прошлый и позапрошлый месяцы.
+    """
+    logging.info("--- [ШЕДУЛЕР] Запуск ежедневного обновления месячных отчетов ---")
+    today = datetime.now()
+
+    # Определяем периоды для обновления: текущий, прошлый и позапрошлый месяцы
+    periods_to_update = [
+        (today.year, today.month),
+        ((today - relativedelta(months=1)).year, (today - relativedelta(months=1)).month),
+        ((today - relativedelta(months=2)).year, (today - relativedelta(months=2)).month),
+    ]
+
+    # Убираем дубликаты на всякий случай
+    unique_periods = sorted(list(set(periods_to_update)), reverse=True)
+
+    loop = asyncio.get_event_loop()
+
+    for year, month in unique_periods:
+        try:
+            logging.info(f"--- Обновление отчетов за {month:02d}.{year} ---")
+
+            # Поскольку ваши функции синхронные, запускаем их в executor'е
+
+            # 1. Зарплатный табель (используем v3)
+            await loop.run_in_executor(None, generate_salary_report_v3, month, year)
+            logging.info(f"Табель 'ЗАРПЛАТА' за {month:02d}.{year} обновлен.")
+
+            # 2. Табель состояния техники
+            await loop.run_in_executor(None, generate_tech_condition_timesheet, month, year)
+            logging.info(f"Табель 'Состояние техники' за {month:02d}.{year} обновлен.")
+
+            # 3. Табель ремонтов и простоев
+            await loop.run_in_executor(None, generate_repair_timesheet, month, year)
+            logging.info(f"Табель 'Ремонтные часы' за {month:02d}.{year} обновлен.")
+
+            await loop.run_in_executor(None, generate_fuel_timesheet, month, year)
+            logging.info(f"Табель 'Учет топлива' за {month:02d}.{year} обновлен.")
+        except Exception as e:
+            logging.error(f"Критическая ошибка при генерации отчетов за {month:02d}.{year}: {e}", exc_info=True)
+            # Продолжаем со следующим периодом, даже если один не удался
+            continue
+
+    logging.info("--- [ШЕДУЛЕР] Ежедневное обновление месячных отчетов завершено ---")
 # --- ЗАДАЧА 6: Ежедневное обновление табеля ЗП ---
 def daily_salary_update_job_wrapper():
     logging.info("Плановая задача: ежедневное обновление табеля ЗП.")

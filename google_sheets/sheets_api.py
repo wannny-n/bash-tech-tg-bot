@@ -3081,3 +3081,165 @@ def generate_repair_timesheet(month: int, year: int):
     except Exception as e:
         logging.error(f"Ошибка при генерации табеля ремонтов: {e}", exc_info=True)
         return "error"
+
+
+def generate_fuel_timesheet(month: int, year: int):
+    """
+    Генерирует табель учета расхода топлива техники.
+    Структура: Тип техники -> Госномер -> расход топлива по дням.
+    """
+    spreadsheet = get_spreadsheet()
+    if not spreadsheet:
+        logging.error("Не удалось сгенерировать табель топлива: нет подключения к Sheets.")
+        return "error"
+
+    report_sheet_name = f"Учет топлива ({month:02d}.{year})"
+    logging.info(f"--- Запуск генерации табеля топлива: {report_sheet_name} ---")
+    try:
+        # --- 1. Подготовка листа ---
+        days_in_month = (datetime(year, month + 1, 1) - timedelta(days=1)).day if month != 12 else 31
+
+        try:
+            worksheet = spreadsheet.worksheet(report_sheet_name)
+            worksheet.clear()
+            worksheet.clear_basic_filter()
+            worksheet.unmerge_cells(f'A1:ZZ{days_in_month + 10}')
+        except gspread.exceptions.WorksheetNotFound:
+            worksheet = spreadsheet.add_worksheet(title=report_sheet_name, rows="200", cols="100")
+        except Exception as e:
+            logging.warning(f"Не удалось полностью очистить лист, но продолжаем: {e}")
+
+        # --- 2. Сбор и подготовка данных ---
+        worksheet_handbook = spreadsheet.worksheet("handbook")
+        worksheet_raw = spreadsheet.worksheet("raw_data")
+
+        all_vehicles_by_type = defaultdict(list)
+        all_vehicles_raw = worksheet_handbook.get("E2:G")
+        for row in all_vehicles_raw:
+            if row and len(row) > 2 and row[0] and row[2]:
+                all_vehicles_by_type[row[2]].append(row[0])
+
+        month_records = []
+        for r in worksheet_raw.get_all_records():
+            try:
+                date_str = r.get('Дата и время записи', '').strip()
+                if date_str:
+                    record_date = datetime.strptime(date_str.split(' ')[0], '%d.%m.%Y')
+                    if record_date.month == month and record_date.year == year:
+                        month_records.append(r)
+            except (ValueError, IndexError):
+                continue
+
+        if not month_records:
+            worksheet.update('A1', [['Нет данных за этот период']])
+            logging.warning(f"Нет данных для табеля топлива за {month:02d}.{year}.")
+            return "success"
+
+        # --- 3. Рисуем шапку ---
+        headers1, headers2 = [""], ["Дата"]
+        sorted_types = sorted(all_vehicles_by_type.keys())
+        all_sorted_vehicles = []
+        col_cursor = 2
+        header_merge_requests = []
+        sheet_id = worksheet.id
+
+        for v_type in sorted_types:
+            vehicles_in_type = sorted(all_vehicles_by_type[v_type])
+            if not vehicles_in_type: continue
+
+            all_sorted_vehicles.extend(vehicles_in_type)
+            headers1.append(v_type)
+            headers1.extend([""] * (len(vehicles_in_type) - 1))
+
+            header_merge_requests.append({
+                "mergeCells": {
+                    "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
+                              "startColumnIndex": col_cursor - 1,
+                              "endColumnIndex": col_cursor + len(vehicles_in_type) - 1},
+                    "mergeType": "MERGE_ALL"
+                }
+            })
+
+            for gos_nomer in vehicles_in_type:
+                headers2.append(gos_nomer)
+                col_cursor += 1
+
+        worksheet.batch_update([
+            {'range': 'A1', 'values': [headers1]},
+            {'range': 'A2', 'values': [headers2]}
+        ], value_input_option='USER_ENTERED')
+
+        if header_merge_requests:
+            spreadsheet.batch_update({'requests': header_merge_requests})
+
+        # --- 4. Агрегация данных по топливу ---
+        # fuel_data[gosnomer][day] = total_fuel
+        fuel_data = defaultdict(lambda: defaultdict(float))
+
+        for record in month_records:
+            try:
+                dt_obj = datetime.strptime(record['Дата и время записи'], '%d.%m.%Y %H:%M:%S')
+                day = dt_obj.day
+                gos_nomer = record.get('Госномер')
+                if not gos_nomer: continue
+
+                fuel = to_float(record.get('Топливо', 0))
+                fuel_data[gos_nomer][day] += fuel
+            except (ValueError, TypeError, IndexError):
+                continue
+
+        # --- 5. Заполнение тела таблицы ---
+        body_batch_updates = []
+        for day in range(1, days_in_month + 1):
+            row_index = day + 2
+            row_data = [f"{day:02d}.{month:02d}.{year}"]
+
+            for gos_nomer in all_sorted_vehicles:
+                day_fuel = fuel_data[gos_nomer].get(day, 0)
+                cell_value = day_fuel if day_fuel > 0 else ""
+                row_data.append(cell_value)
+
+            body_batch_updates.append({
+                'range': f'A{row_index}:{gspread.utils.rowcol_to_a1(row_index, len(row_data))}',
+                'values': [row_data]
+            })
+
+        if body_batch_updates:
+            worksheet.batch_update(body_batch_updates, value_input_option='USER_ENTERED')
+
+        # --- 6. Итоговая строка ---
+        row_after_days = days_in_month + 3
+        total_row = ["Итого топлива за месяц"]
+
+        for gos_nomer in all_sorted_vehicles:
+            total_fuel = sum(fuel_data[gos_nomer].values())
+            total_row.append(f"{total_fuel} л." if total_fuel > 0 else "")
+
+        worksheet.update(f'A{row_after_days}', [total_row], value_input_option='USER_ENTERED')
+
+        # --- 7. Архивация старых отчетов ---
+        logging.info("Проверка и удаление старых листов 'Учет топлива'...")
+        ARCHIVE_PREFIX = "Учет топлива ("
+        three_months_ago = (datetime.now().replace(day=1) - timedelta(days=90)).replace(day=1)
+
+        all_worksheets = spreadsheet.worksheets()
+
+        for worksheet in all_worksheets:
+            if worksheet.title.startswith(ARCHIVE_PREFIX) and worksheet.title != report_sheet_name:
+                try:
+                    date_str = worksheet.title.split('(')[1].split(')')[0]
+                    sheet_date = datetime.strptime(f"01.{date_str}", '%d.%m.%Y')
+
+                    if sheet_date.date() < three_months_ago.date():
+                        spreadsheet.del_worksheet(worksheet)
+                        logging.info(f"Удален старый лист: {worksheet.title}")
+                except (ValueError, IndexError) as e:
+                    logging.warning(f"Не удалось обработать имя листа '{worksheet.title}' для архивации: {e}")
+                    continue
+
+        logging.info(f"Табель учета топлива '{report_sheet_name}' успешно сгенерирован.")
+        return "success"
+
+    except Exception as e:
+        logging.error(f"Ошибка при генерации табеля топлива: {e}", exc_info=True)
+        return "error"

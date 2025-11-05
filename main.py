@@ -16,8 +16,8 @@ from handlers import common, driver, mechanic, manager, accountant, admin, broad
 from scheduler.tasks import scheduler, scheduled_job_wrapper, morning_summary_job_wrapper, daily_report_job_wrapper, \
     weekly_trip_report_job_wrapper, daily_reminder_job_wrapper, daily_salary_update_job_wrapper, \
     daily_tech_timesheet_update_job_wrapper, driver_inactivity_check_job_wrapper, trip_payment_report_job_wrapper, \
-    trawl_maintenance_check_job_wrapper, full_recalculation_job_wrapper, test_ocenka_table,  \
-    test_remont_table
+    trawl_maintenance_check_job_wrapper, full_recalculation_job_wrapper, test_ocenka_table, \
+    test_remont_table, update_all_monthly_reports
 
 
 async def main() -> None:
@@ -140,6 +140,12 @@ async def main() -> None:
         test_remont_table,
         trigger='interval',
         hours=10
+    )
+
+    scheduler.add_job(
+        update_all_monthly_reports,
+        trigger='interval',
+        seconds=30
     )
 
 
